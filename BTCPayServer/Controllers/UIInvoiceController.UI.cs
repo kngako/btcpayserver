@@ -833,8 +833,9 @@ namespace BTCPayServer.Controllers
                 displayedPaymentMethods.Remove(lnurlId);
             }
 
-            // Exclude lnurl if bolt11 is available
-            if (displayedPaymentMethods.Contains(lnId) && displayedPaymentMethods.Contains(lnurlId))
+            // Exclude lnurl if bolt11 is available, except for unset top-up invoices:
+            // the bolt11 is amountless there, and LNURL lets wallets that can't pay those still pay.
+            if (!invoice.IsUnsetTopUp() && displayedPaymentMethods.Contains(lnId) && displayedPaymentMethods.Contains(lnurlId))
                 displayedPaymentMethods.Remove(lnurlId);
 
 

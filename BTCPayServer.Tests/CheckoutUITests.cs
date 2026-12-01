@@ -50,9 +50,11 @@ namespace BTCPayServer.Tests
             var invoiceId = await s.CreateInvoice(amount: null);
             await s.GoToInvoiceCheckout(invoiceId);
             await s.Page.Locator(".payment-method").First.WaitForAsync();
-            Assert.Equal(2, await s.Page.Locator(".payment-method").CountAsync());
+            // Unset top-up invoices keep LNURL next to the amountless BOLT11
+            Assert.Equal(3, await s.Page.Locator(".payment-method").CountAsync());
             await Expect(s.Page.Locator(".payment-method.active")).ToContainTextAsync("Bitcoin");
             await Expect(s.Page.Locator(".payment-method:nth-child(2)")).ToContainTextAsync("Lightning");
+            await Expect(s.Page.Locator(".payment-method:nth-child(3)")).ToContainTextAsync("LNURL");
             var qrValue = await s.Page.Locator(".qr-container").GetAttributeAsync("data-qr-value");
             var clipboard = await s.Page.Locator(".qr-container").GetAttributeAsync("data-clipboard");
             var payUrl = await s.Page.Locator("#PayInWallet").GetAttributeAsync("href");
@@ -77,13 +79,23 @@ namespace BTCPayServer.Tests
             await Expect(s.Page.Locator("#PaymentDetails-ExchangeRate")).ToContainTextAsync("$");
             await Expect(s.Page.Locator("#PaymentDetails-RecommendedFee")).ToContainTextAsync("sat/byte");
 
-            // Switch to LNURL
+            // Switch to Lightning (amountless BOLT11)
             await s.Page.ClickAsync(".payment-method:nth-child(2)");
             await TestUtils.EventuallyAsync(async () =>
             {
                 payUrl = await s.Page.Locator("#PayInWallet").GetAttributeAsync("href");
                 Assert.StartsWith("lightning:lnbcrt", payUrl);
                 Assert.StartsWith("lnbcrt", await s.Page.Locator("#Lightning_BTC-CHAIN .truncate-center").GetAttributeAsync("data-text"));
+                await s.ElementDoesNotExist("#Address_BTC-CHAIN");
+            });
+
+            // Switch to LNURL
+            await s.Page.ClickAsync(".payment-method:nth-child(3)");
+            await TestUtils.EventuallyAsync(async () =>
+            {
+                payUrl = await s.Page.Locator("#PayInWallet").GetAttributeAsync("href");
+                Assert.StartsWith("lightning:lnurl", payUrl);
+                Assert.StartsWith("lnurl", await s.Page.Locator("#Lightning_BTC-CHAIN .truncate-center").GetAttributeAsync("data-text"));
                 await s.ElementDoesNotExist("#Address_BTC-CHAIN");
             });
 
