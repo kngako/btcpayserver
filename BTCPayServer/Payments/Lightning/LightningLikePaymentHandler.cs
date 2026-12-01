@@ -79,13 +79,10 @@ namespace BTCPayServer.Payments.Lightning
         {
             var paymentPrompt = context.Prompt;
 
-            var preferOnion = Uri.TryCreate(context.InvoiceEntity.ServerUrl, UriKind.Absolute, out var u) && u.IsOnion();
-
             var storeBlob = context.StoreBlob;
             var store = context.Store;
 
             var config = ParsePaymentMethodConfig(context.PaymentMethodConfig);
-            var nodeInfo = GetNodeInfo(config, context.Logs, preferOnion);
 
             var invoice = context.InvoiceEntity;
             decimal due = paymentPrompt.Calculate().Due;
@@ -97,21 +94,25 @@ namespace BTCPayServer.Payments.Lightning
 
             LightningInvoice? lightningInvoice;
 
-            string description = storeBlob.LightningDescriptionTemplate;
-            description = description.Replace("{StoreName}", store.StoreName ?? "", StringComparison.OrdinalIgnoreCase)
-                .Replace("{ItemDescription}", invoice.Metadata.ItemDesc ?? "", StringComparison.OrdinalIgnoreCase)
-                .Replace("{OrderId}", invoice.Metadata.OrderId ?? "", StringComparison.OrdinalIgnoreCase);
+            var template = new TextTemplate(storeBlob.LightningDescriptionTemplate)
+            {
+                NotFoundReplacement = path => $"{{{path}}}",
+                ParsingErrorReplacement = path => $"{{{path}}}"
+            };
+            var description = template.Render(new JObject
+            {
+                ["StoreName"] = store.StoreName,
+                ["ItemDescription"] = invoice.Metadata.ItemDesc,
+                ["OrderId"] = invoice.Metadata.OrderId
+            });
             using (var cts = new CancellationTokenSource(LightningTimeout))
             {
                 try
                 {
-                    var request = produceParams(
-                        invoice.Metadata,
-                        due,
-                        description,
-                        expiry
-                    );
-
+                    // For top-up invoices, pass LightMoney.Zero to request an amountless bolt11.
+                    // The backend decides whether it supports this
+                    var invoiceAmount = isTopUpInvoice ? LightMoney.Zero : new LightMoney(due, LightMoneyUnit.BTC);
+                    var request = BuildLightningInvoiceRequest(invoice.Metadata, invoiceAmount, description, expiry);
                     request.PrivateRouteHints = storeBlob.LightningPrivateRouteHints;
                     lightningInvoice = await client.CreateInvoice(request, cts.Token);
 
@@ -141,36 +142,35 @@ namespace BTCPayServer.Payments.Lightning
             {
                 PaymentHash = lightningInvoice.GetPaymentHash(_Network.NBitcoinNetwork),
                 Preimage = string.IsNullOrEmpty(lightningInvoice.Preimage) ? null : uint256.Parse(lightningInvoice.Preimage),
-                InvoiceId = lightningInvoice.Id,
-                NodeInfo = (await nodeInfo).FirstOrDefault()?.ToString()
+                InvoiceId = lightningInvoice.Id
             };
             if (details.PaymentHash is {} h)
                 context.TrackedDestinations.Add(h.ToString());
             paymentPrompt.Details = JObject.FromObject(details, Serializer);
         }
 
+        /// <summary>
+        /// Item code that asks for the BOLT11 to commit to <see cref="InvoiceMetadata.ItemDesc"/>
+        /// through a description hash (<c>h</c> tag) instead of carrying it in clear text.
+        /// </summary>
+        public const string DescriptionHashItemCode = "descriptionHash";
 
-        private CreateInvoiceParams produceParams(
-            InvoiceMetadata metadata,
-            decimal due,
-            string description,
-            TimeSpan expiry
-        ) {
-            // Hacky way to make descriptionHash on lighting invoices...
-            if (!string.IsNullOrEmpty(metadata.ItemDesc) && metadata.ItemCode == "descriptionHash") {
-                return new CreateInvoiceParams(
-                    new LightMoney(due, LightMoneyUnit.BTC),
-                    metadata.ItemDesc,
-                    expiry
-                ) {
-                    DescriptionHashOnly = true
-                };
-            } else if (!string.IsNullOrEmpty(metadata.ItemDesc)) {
-                return new CreateInvoiceParams(new LightMoney(due, LightMoneyUnit.BTC), metadata.ItemDesc, expiry);
-            } else {
-                return new CreateInvoiceParams(new LightMoney(due, LightMoneyUnit.BTC), description, expiry);
-            }
+        /// <summary>
+        /// Builds the BOLT11 request. When the invoice has an item description it is used verbatim
+        /// as the BOLT11 description (instead of the store's description template), and with
+        /// <see cref="DescriptionHashItemCode"/> as item code only its hash is put in the BOLT11.
+        /// </summary>
+        public static CreateInvoiceParams BuildLightningInvoiceRequest(InvoiceMetadata metadata, LightMoney amount, string templateDescription, TimeSpan expiry)
+        {
+            var itemDesc = metadata.ItemDesc;
+            if (string.IsNullOrEmpty(itemDesc))
+                return new CreateInvoiceParams(amount, templateDescription, expiry);
+            return new CreateInvoiceParams(amount, itemDesc, expiry)
+            {
+                DescriptionHashOnly = metadata.ItemCode == DescriptionHashItemCode
+            };
         }
+
 
         public async Task<NodeInfo[]> GetNodeInfo(LightningPaymentMethodConfig supportedPaymentMethod, PrefixedInvoiceLogs? invoiceLogs,
             bool? preferOnion = null, bool throws = false)
@@ -240,14 +240,17 @@ namespace BTCPayServer.Payments.Lightning
             return supportedPaymentMethod.CreateLightningClient(_Network, Options.Value, _lightningClientFactory);
         }
 
-        public async Task TestConnection(NodeInfo nodeInfo, CancellationToken cancellation)
+        public Task TestConnection(NodeInfo nodeInfo, CancellationToken cancellation)
+            => TestConnection(nodeInfo, true, cancellation);
+
+        public async Task TestConnection(NodeInfo nodeInfo, bool allowUnsafe, CancellationToken cancellation)
         {
             try
             {
                 if (!Utils.TryParseEndpoint(nodeInfo.Host, nodeInfo.Port, out var endpoint))
                     throw new PaymentMethodUnavailableException($"Could not parse the endpoint {nodeInfo.Host}");
 
-                using var tcp = await _socketFactory.ConnectAsync(endpoint, cancellation);
+                using var tcp = await _socketFactory.ConnectAsync(endpoint, allowUnsafe, cancellation);
             }
             catch (Exception ex)
             {
@@ -291,7 +294,7 @@ namespace BTCPayServer.Payments.Lightning
                 validationContext.Config = new JObject() { ["connectionString"] = validationContext.Config.Value<string>()! };
 #pragma warning disable CS0618 // Type or member is obsolete
             var config = ParsePaymentMethodConfig(validationContext.Config);
-            if (config.ConnectionString == LightningPaymentMethodConfig.InternalNode)
+            if (config.ConnectionString == LightningPaymentMethodConfig.InternalNode || config.IsInternalNode)
                 config.SetInternalNode();
             LightningPaymentMethodConfig? oldConfig = null;
             if (validationContext.PreviousConfig is not null)
@@ -299,10 +302,32 @@ namespace BTCPayServer.Payments.Lightning
             var connectionStringChanged = oldConfig?.ConnectionString != config.ConnectionString;
             if (connectionStringChanged && !string.IsNullOrEmpty(config.ConnectionString))
             {
+                if (!BTCPayServer.Extensions.HasLightningConnectionType(config.ConnectionString))
+                {
+                    validationContext.ModelState.AddModelError(nameof(config.ConnectionString),
+                        "The connection string must include the 'type=' parameter.");
+                    return;
+                }
+
                 // Let's check the connection string can be parsed and is safe to use for non-admin.
                 try
                 {
-                    var client = _lightningClientFactory.Create(config.ConnectionString, _Network);
+                    var safe = BTCPayServer.Extensions.IsSafeLightningConnectionString(config.ConnectionString);
+                    if (!safe)
+                    {
+                        var canManage = (await validationContext.AuthorizationService.AuthorizeAsync(validationContext.User, null,
+                            new PolicyRequirement(Policies.CanModifyServerSettings))).Succeeded;
+                        if (!canManage)
+                        {
+                            validationContext.ModelState.AddModelError(nameof(config.ConnectionString),
+                                $"You do not have 'btcpay.server.canmodifyserversettings' rights, so the connection string should not contain parameters ending in 'filepath' or 'directorypath', use custom LND TLS handling, point to a local endpoint, or use a DNS name for a non-HTTP endpoint.");
+                            return;
+                        }
+                    }
+                    config.AllowUnsafeConnection = !safe;
+
+                    var client = _lightningClientFactory.Create(config.ConnectionString, _Network,
+                        config.IsUnsafeConnectionAllowed());
                     if (client is IExtendedLightningClient vlc)
                     {
                         var result = await vlc.Validate();
@@ -313,17 +338,6 @@ namespace BTCPayServer.Payments.Lightning
                         }
                     }
 
-                    if (!client.IsSafe(config.ConnectionString))
-                    {
-                        var canManage = (await validationContext.AuthorizationService.AuthorizeAsync(validationContext.User, null,
-                            new PolicyRequirement(Policies.CanModifyServerSettings))).Succeeded;
-                        if (!canManage)
-                        {
-                            validationContext.ModelState.AddModelError(nameof(config.ConnectionString),
-                                $"You do not have 'btcpay.server.canmodifyserversettings' rights, so the connection string should not contain 'cookiefilepath', 'macaroondirectorypath', 'macaroonfilepath', and should not point to a local ip or to a dns name ending with '.internal', '.local', '.lan' or '.'.");
-                            return;
-                        }
-                    }
                 }
                 catch (FormatException ex)
                 {
@@ -335,6 +349,10 @@ namespace BTCPayServer.Payments.Lightning
                     validationContext.ModelState.AddModelError(nameof(config.ConnectionString), "Invalid connection string");
                     return;
                 }
+            }
+            else if (!connectionStringChanged && !config.IsInternalNode)
+            {
+                config.AllowUnsafeConnection = oldConfig?.AllowUnsafeConnection;
             }
 
             if (oldConfig?.IsInternalNode != config.IsInternalNode && config.IsInternalNode)

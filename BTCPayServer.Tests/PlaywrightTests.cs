@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web;
 using BTCPayServer.Abstractions.Models;
@@ -15,6 +18,7 @@ using BTCPayServer.Events;
 using BTCPayServer.Lightning;
 using BTCPayServer.Lightning.Tests;
 using BTCPayServer.Payments;
+using BTCPayServer.Plugins.Maintenance;
 using BTCPayServer.Services;
 using BTCPayServer.Services.Invoices;
 using BTCPayServer.Services.Wallets;
@@ -47,6 +51,7 @@ namespace BTCPayServer.Tests
         public async Task CanNavigateServerSettings()
         {
             await using var s = CreatePlaywrightTester();
+            await s.Server.InstallHostCommands();
             await s.StartAsync();
             await s.RegisterNewUser(true);
             await s.SkipWizard();
@@ -82,7 +87,6 @@ namespace BTCPayServer.Tests
                 invoiceId = s.Page.Url[(s.Page.Url.LastIndexOf("/", StringComparison.Ordinal) + 1)..];
             }
 
-            await s.Page.Context.Pages.First().BringToFrontAsync();
             await s.GoToUrl($"/invoices/{invoiceId}/");
             await Expect(s.Page.Locator("text=aa@aa.com")).ToBeVisibleAsync();
             // Payment Request
@@ -96,17 +100,16 @@ namespace BTCPayServer.Tests
             var editUrl = new Uri(s.Page.Url);
             var opening = s.Page.Context.WaitForPageAsync();
             await s.Page.ClickAsync("#ViewPaymentRequest");
-            var popOutPage = await opening;
-            await popOutPage.ClickAsync("[data-test='form-button']");
-            await popOutPage.FillAsync("input[name='buyerEmail']", "aa@aa.com");
-            Assert.Contains("Enter your email", await popOutPage.ContentAsync());
-            await popOutPage.ClickAsync("#page-primary");
-            invoiceId = popOutPage.Url.Split('/').Last();
-            await popOutPage.CloseAsync();
-            await s.Page.Context.Pages.First().BringToFrontAsync();
-            await s.GoToUrl(editUrl.PathAndQuery);
-
-            await Expect(s.Page.Locator("#Email")).ToHaveValueAsync("aa@aa.com");
+            await using (await s.SwitchPage(opening))
+            {
+                await s.Page.ClickAsync("[data-test='form-button']");
+                await s.Page.FillAsync("input[name='buyerEmail']", "aa@aa.com");
+                Assert.Contains("Enter your email", await s.Page.ContentAsync());
+                await s.Page.ClickAsync("#page-primary");
+                invoiceId = s.Page.Url.Split('/').Last();
+                await s.GoToUrl(editUrl.PathAndQuery);
+                await Expect(s.Page.Locator("#Email")).ToHaveValueAsync("aa@aa.com");
+            }
             var invoice = await s.Server.PayTester.GetService<InvoiceRepository>().GetInvoice(invoiceId);
             Assert.Equal("aa@aa.com", invoice.Metadata.BuyerEmail);
 
@@ -167,6 +170,46 @@ namespace BTCPayServer.Tests
             await s.ClickPagePrimary();
             var selectOptions = await s.Page.Locator("#FormId >> option").CountAsync();
             Assert.Equal(4, selectOptions);
+        }
+
+        [Fact]
+        public async Task CanUsePayButtonFromExternalWebsite()
+        {
+            await using var s = CreatePlaywrightTester();
+            await s.StartAsync();
+            await s.InitializeBTCPayServer();
+
+            await s.GoToStore(s.StoreId, StoreNavPages.PayButton);
+            await s.Page.Locator("#enable-pay-button").ClickAsync();
+            var generatedCode = s.Page.Locator(".pay-button__generated-code");
+            await Expect(generatedCode).ToContainTextAsync("btcpay-form");
+            await s.Page.Locator("#price").FillAsync("10");
+            await s.Page.Locator("#useModal").CheckAsync();
+            await Expect(generatedCode).ToContainTextAsync("modal/btcpay.js");
+            await s.Page.WaitForFunctionAsync("() => !!window.btcpay");
+            var payButtonCode = await generatedCode.InnerTextAsync();
+
+            using var merchantServer = new FakeServer();
+            await merchantServer.Start();
+            var merchantUrl = merchantServer.ServerUri;
+            var navigation = s.Page.GotoAsync(merchantUrl.AbsoluteUri);
+            var request = await merchantServer.GetNextRequest();
+            var body = System.Text.Encoding.UTF8.GetBytes($"<!doctype html><html><body>{payButtonCode}</body></html>");
+            request.Response.StatusCode = 200;
+            request.Response.ContentType = "text/html";
+            request.Response.ContentLength = body.Length;
+            await request.Response.Body.WriteAsync(body);
+            merchantServer.Done();
+            await navigation;
+
+            await Expect(s.Page).ToHaveURLAsync(merchantUrl.AbsoluteUri);
+            await Expect(s.Page.Locator(".btcpay-form")).ToBeVisibleAsync();
+            await s.Page.WaitForFunctionAsync("() => !!window.btcpay");
+            await s.Page.Locator(".btcpay-form .submit").ClickAsync();
+
+            var checkoutFrame = s.Page.Locator("iframe[name='btcpay']");
+            await Expect(checkoutFrame).ToBeVisibleAsync();
+            await Expect(s.Page.FrameLocator("iframe[name='btcpay']").Locator("#Checkout")).ToBeVisibleAsync();
         }
 
         [Fact]
@@ -301,37 +344,6 @@ namespace BTCPayServer.Tests
 
 
         [Fact]
-        public async Task CanChangeUserMail()
-        {
-            await using var s = CreatePlaywrightTester();
-            await s.StartAsync();
-            var tester = s.Server;
-            var u1 = tester.NewAccount();
-            await u1.GrantAccessAsync();
-            await u1.MakeAdmin(false);
-            var u2 = tester.NewAccount();
-            await u2.GrantAccessAsync();
-            await u2.MakeAdmin(false);
-            await s.GoToLogin();
-            await s.LogIn(u1.RegisterDetails.Email, u1.RegisterDetails.Password);
-            await s.GoToProfile();
-            await s.Page.Locator("#Email").ClearAsync();
-            await s.Page.FillAsync("#Email", u2.RegisterDetails.Email);
-            await s.ClickPagePrimary();
-            await s.FindAlertMessage(StatusMessageModel.StatusSeverity.Error, partialText: "The email address is already in use with an other account.");
-            await s.GoToProfile();
-            await s.Page.Locator("#Email").ClearAsync();
-            var changedEmail = Guid.NewGuid() + "@lol.com";
-            await s.Page.FillAsync("#Email", changedEmail);
-            await s.ClickPagePrimary();
-            await s.FindAlertMessage();
-            using var scope = tester.PayTester.ServiceProvider.CreateScope();
-            var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-            Assert.NotNull(await manager.FindByNameAsync(changedEmail));
-            Assert.NotNull(await manager.FindByEmailAsync(changedEmail));
-        }
-
-        [Fact]
         [Trait("Playwright", "Playwright")]
         [Trait("Lightning", "Lightning")]
         public async Task CanUseLNURL()
@@ -339,6 +351,7 @@ namespace BTCPayServer.Tests
             await using var s = CreatePlaywrightTester();
             s.Server.DeleteStore = false;
             s.Server.ActivateLightning();
+            s.Server.PayTester.DisableSSRFProtection = true;
             await s.StartAsync();
             await s.Server.EnsureChannelsSetup();
             var cryptoCode = "BTC";
@@ -363,6 +376,20 @@ namespace BTCPayServer.Tests
 
             await s.Page.CheckAsync("#LUD12Enabled");
             await s.ClickPagePrimary();
+
+            var store = await s.Server.PayTester.StoreRepository.FindStore(storeId);
+            var storeBlob = store.GetStoreBlob();
+            storeBlob.AnyoneCanInvoice = true;
+            store.SetStoreBlob(storeBlob);
+            await s.Server.PayTester.StoreRepository.UpdateStore(store);
+            using (var zeroAmountResponse = await s.Server.PayTester.HttpClient.GetAsync($"BTC/lnurl/{storeId}/pay?amount=0"))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, zeroAmountResponse.StatusCode);
+            }
+            using (var negativeAmountResponse = await s.Server.PayTester.HttpClient.GetAsync($"BTC/lnurl/{storeId}/pay?amount=-1"))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, negativeAmountResponse.StatusCode);
+            }
 
             // Topup Invoice test
             var i = await s.CreateInvoice(storeId, null, cryptoCode);
@@ -753,13 +780,23 @@ namespace BTCPayServer.Tests
             await s.FindAlertMessage(partialText: "Password successfully set");
             user.Password = "Password@1!";
 
-            var userPage = await s.Browser.NewPageAsync();
+            await using var userContext = await s.Browser.NewContextAsync();
+            var userPage = await userContext.NewPageAsync();
             await using (await s.SwitchPage(userPage, false))
             {
                 await s.GoToLogin();
                 await s.LogIn(user.Email, user.Password);
                 await s.SkipWizard();
             }
+
+            await SetManagedUserAdmin(false);
+            await AssertCanAccessServerSettings(userPage, false);
+            await SetManagedUserAdmin(true);
+            await AssertCanAccessServerSettings(userPage, true);
+            await SetManagedUserAdmin(false);
+            await AssertCanAccessServerSettings(userPage, false);
+            await s.GoToServer(ServerNavPages.Users);
+
             // Manage user status (disable and enable)
             // Disable user
             await s.Page.Locator("#SearchTerm").ClearAsync();
@@ -774,7 +811,8 @@ namespace BTCPayServer.Tests
 
             await using (await s.SwitchPage(userPage, false))
             {
-                await s.Page.ReloadAsync();
+                await s.Page.GotoAsync(s.Link("/server/policies"), new() { WaitUntil = WaitUntilState.Commit });
+                await s.GoToLogin();
                 await s.LogIn(user.Email, user.Password);
                 await s.FindAlertMessage(StatusMessageModel.StatusSeverity.Warning, partialText: "Your user account is currently disabled");
             }
@@ -794,8 +832,7 @@ namespace BTCPayServer.Tests
             {
                 // Can log again
                 await s.LogIn(user.Email, "Password@1!");
-                await s.CreateNewStore();
-                await s.Logout();
+                await s.Page.WaitForURLAsync("**/stores/create");
             }
 
             // Manage user details (edit)
@@ -822,6 +859,40 @@ namespace BTCPayServer.Tests
             await s.Page.ClickAsync("#ConfirmContinue");
             await s.FindAlertMessage(partialText: "User deleted");
             await s.Page.AssertNoError();
+
+            async Task SetManagedUserAdmin(bool isAdmin)
+            {
+                await s.GoToServer(ServerNavPages.Users);
+                await s.Page.Locator("#SearchTerm").ClearAsync();
+                await s.Page.FillAsync("#SearchTerm", user.RegisterDetails.Email);
+                await s.Page.Locator("#SearchTerm").PressAsync("Enter");
+                var rows = s.Page.Locator("#UsersList tr.user-overview-row");
+                await Expect(rows).ToHaveCountAsync(1);
+                await Expect(rows.First).ToContainTextAsync(user.RegisterDetails.Email);
+                await rows.First.Locator(".user-edit").ClickAsync();
+                var adminCheckbox = s.Page.Locator("#IsAdmin");
+                if (await adminCheckbox.IsCheckedAsync() == isAdmin)
+                    return;
+                await adminCheckbox.SetCheckedAsync(isAdmin);
+                await s.ClickPagePrimary();
+                await s.FindAlertMessage(partialText: "User successfully updated");
+            }
+
+            async Task AssertCanAccessServerSettings(IPage page, bool expected)
+            {
+                await using (await s.SwitchPage(page, false))
+                {
+                    await s.Page.GotoAsync(s.Link("/server/policies"), new() { WaitUntil = WaitUntilState.Commit });
+                    if (expected)
+                    {
+                        await Expect(s.Page).ToHaveURLAsync(s.Link("/server/policies"));
+                    }
+                    else
+                    {
+                        await Expect(s.Page).ToHaveURLAsync(new Regex("/errors/403"));
+                    }
+                }
+            }
         }
 
 
@@ -829,23 +900,12 @@ namespace BTCPayServer.Tests
         public async Task CanUseSSHService()
         {
             await using var s = CreatePlaywrightTester();
+            await s.Server.InstallHostCommands();
             await s.StartAsync();
-            var settings = s.Server.PayTester.GetService<SettingsRepository>();
-            var policies = await settings.GetSettingAsync<PoliciesSettings>() ?? new PoliciesSettings();
-            policies.DisableSSHService = false;
-            await settings.UpdateSetting(policies);
             await s.RegisterNewUser(isAdmin: true);
             await s.GoToUrl("/server/services");
             await s.Page.WaitForLoadStateAsync();
             Assert.Contains("server/services/ssh", await s.Page.ContentAsync());
-            using (var client = await s.Server.PayTester.GetService<BTCPayServerOptions>().SSHSettings
-                .ConnectAsync())
-            {
-                var result = await client.RunBash("echo hello");
-                Assert.Equal(string.Empty, result.Error);
-                Assert.Equal("hello\n", result.Output);
-                Assert.Equal(0, result.ExitStatus);
-            }
 
             await s.GoToUrl("/server/services/ssh");
             await s.Page.AssertNoError();
@@ -866,19 +926,25 @@ namespace BTCPayServer.Tests
             text = await s.Page.Locator("#SSHKeyFileContent").TextContentAsync();
             Assert.DoesNotContain("test2", text);
 
-            // Let's try to disable it now
-            await s.Page.ClickAsync("#disable");
-            await s.Page.FillAsync("#ConfirmInput", "DISABLE");
-            await s.Page.ClickAsync("#ConfirmContinue");
-            await s.GoToUrl("/server/services/ssh", true);
-            Assert.True((await s.Page.ContentAsync()).Contains("404 - Page not found", StringComparison.OrdinalIgnoreCase));
+            if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+            {
+                var hostIntegrationState = s.Server.PayTester.GetService<HostIntegrationState>();
+                var hostIntegration = hostIntegrationState.Current;
+                Assert.NotNull(hostIntegration);
+                Assert.Contains(HostCommands.ShowAuthorizedKeys, hostIntegration.Commands);
+                Assert.Equal("tests", hostIntegration.DeploymentType);
 
-            policies = await settings.GetSettingAsync<PoliciesSettings>();
-            Assert.NotNull(policies);
-            Assert.True(policies.DisableSSHService);
+                File.Delete(s.Server.PayTester.btcpayHostExecutable);
+                using var signal = Process.Start("kill", $"-HUP {Environment.ProcessId}");
+                Assert.NotNull(signal);
+                await signal.WaitForExitAsync();
+                Assert.Equal(0, signal.ExitCode);
 
-            policies.DisableSSHService = false;
-            await settings.UpdateSetting(policies);
+                TestUtils.Eventually(() =>
+                {
+                    Assert.Null(hostIntegrationState.Current);
+                });
+            }
         }
 
         [Fact]
@@ -967,6 +1033,55 @@ namespace BTCPayServer.Tests
         }
 
         [Fact]
+        public async Task CanChangeUserMail()
+        {
+            await using var s = CreatePlaywrightTester();
+            await s.StartAsync();
+            var oldEmail = await s.RegisterNewUser();
+            var newEmail = $"{RandomUtils.GetUInt256().ToString()[..20]}@example.com";
+            var otherUser = s.Server.NewAccount();
+            await otherUser.GrantAccessAsync();
+            await otherUser.MakeAdmin(false);
+            await s.SkipWizard();
+            await s.GoToUrl("/account");
+
+            await s.Page.FillAsync("#Email", newEmail);
+            await s.ClickPagePrimary();
+            await Expect(s.Page.Locator("[data-valmsg-for=CurrentPassword]")).ToContainTextAsync("The current password is not correct.");
+
+            await s.GoToUrl("/account");
+            await Expect(s.Page.Locator("#Email")).ToHaveValueAsync(oldEmail);
+            await s.Page.FillAsync("#Email", newEmail);
+            await s.Page.FillAsync("#CurrentPassword", "incorrect");
+            await s.ClickPagePrimary();
+            await Expect(s.Page.Locator("[data-valmsg-for=CurrentPassword]")).ToContainTextAsync("The current password is not correct.");
+
+            await s.GoToUrl("/account");
+            await Expect(s.Page.Locator("#Email")).ToHaveValueAsync(oldEmail);
+            await s.Page.FillAsync("#Email", otherUser.RegisterDetails.Email);
+            await s.Page.FillAsync("#CurrentPassword", "123456");
+            await s.ClickPagePrimary();
+            await s.FindAlertMessage(StatusMessageModel.StatusSeverity.Error, partialText: "The email address is already in use with an other account.");
+
+            await s.GoToUrl("/account");
+            await Expect(s.Page.Locator("#Email")).ToHaveValueAsync(oldEmail);
+            await s.Page.FillAsync("#Email", newEmail);
+            await s.Page.FillAsync("#CurrentPassword", "123456");
+            await s.ClickPagePrimary();
+            await s.FindAlertMessage(partialText: "Your profile has been updated");
+            await Expect(s.Page.Locator("#Email")).ToHaveValueAsync(newEmail);
+
+            using var scope = s.Server.PayTester.ServiceProvider.CreateScope();
+            var manager = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            Assert.NotNull(await manager.FindByNameAsync(newEmail));
+            Assert.NotNull(await manager.FindByEmailAsync(newEmail));
+
+            await s.Logout();
+            await s.LogIn(newEmail, "123456");
+            await s.Page.AssertNoError();
+        }
+
+        [Fact]
         public async Task CanUseStoreTemplate()
         {
             await using var s = CreatePlaywrightTester(newDb: true);
@@ -981,7 +1096,8 @@ namespace BTCPayServer.Tests
                 CelebratePayment = false,
                 DefaultLang = "fr-FR",
                 NetworkFeeMode = NetworkFeeMode.MultiplePaymentsOnly,
-                ShowStoreHeader = false
+                ShowStoreHeader = false,
+                AllowZeroAmountInvoices = true
             });
             await s.GoToServer();
             await s.Page.ClickAsync("#SetTemplate");
@@ -991,6 +1107,7 @@ namespace BTCPayServer.Tests
             Assert.Equal("Can Use Store?", newStore.Name);
             Assert.Equal("https://test.com/", newStore.Website);
             Assert.False(newStore.CelebratePayment);
+            Assert.True(newStore.AllowZeroAmountInvoices);
             Assert.Equal("fr-FR", newStore.DefaultLang);
             Assert.Equal(NetworkFeeMode.MultiplePaymentsOnly, newStore.NetworkFeeMode);
             Assert.False(newStore.ShowStoreHeader);
@@ -1724,7 +1841,15 @@ namespace BTCPayServer.Tests
             await s.Page.ClickAsync("[data-invoice-state-badge] .dropdown-menu button:first-child");
             await TestUtils.EventuallyAsync(async () => Assert.Contains("Settled (marked)", await s.Page.ContentAsync()));
 
-            // Zero amount invoice should redirect to receipt
+            // Zero amount invoice creation is disabled by default.
+            await s.CreateInvoice(0, expectedSeverity: StatusMessageModel.StatusSeverity.Error);
+
+            var client = await s.AsTestAccount().CreateClient();
+            var store = await client.GetStore(s.StoreId);
+            store.AllowZeroAmountInvoices = true;
+            await client.UpdateStore(store.Id, store);
+
+            // Zero amount invoice should redirect to receipt when explicitly allowed.
             var zeroAmountId = await s.CreateInvoice(0);
             await s.GoToUrl($"/i/{zeroAmountId}");
             Assert.EndsWith("/receipt", s.Page.Url);
@@ -1909,7 +2034,8 @@ namespace BTCPayServer.Tests
                     Policies.CanModifyServerSettings
              });
 
-            await s.GoToUrl("/logout");
+            await s.GoToHome();
+            await s.Logout();
             await alice.MakeAdmin();
 
             await s.GoToLogin();
@@ -2210,8 +2336,9 @@ namespace BTCPayServer.Tests
             await s.AssertPageAccess(false, GetStorePath("lightning/BTC"));
             await s.AssertPageAccess(false, GetStorePath("lightning/BTC/settings"));
             await s.AssertPageAccess(false, GetStorePath("apps/create"));
+            await s.AssertPageAccess(false, GetStorePath("tokens"));
 
-            var storeSettingsPaths = new [] {"settings", "rates", "checkout", "tokens", "users", "roles", "webhooks",
+            var storeSettingsPaths = new [] {"settings", "rates", "checkout", "users", "roles", "webhooks",
                 "payout-processors", "payout-processors/onchain-automated/BTC", "payout-processors/lightning-automated/BTC",
                 "emails/rules", "email-settings", "forms"};
             foreach (var path in storeSettingsPaths)
@@ -2257,6 +2384,39 @@ namespace BTCPayServer.Tests
             Assert.Contains("100.00 USD", content);
             Assert.Contains(i, content);
 
+            var api = await s.AsTestAccount().CreateClient();
+            var unsafeOrderUrlInvoice = await api.CreateInvoice(s.StoreId, new CreateInvoiceRequest
+            {
+                Amount = 1,
+                Currency = "USD",
+                Metadata = new JObject
+                {
+                    ["orderId"] = "unsafe-order",
+                    ["orderUrl"] = "javascript:alert(1)"
+                },
+                Receipt = new InvoiceDataBase.ReceiptOptions { Enabled = true }
+            });
+            await s.GoToUrl($"/i/{unsafeOrderUrlInvoice.Id}/receipt");
+            Assert.Equal(0, await s.Page.Locator("#StoreLink").CountAsync());
+            await s.GoToInvoice(unsafeOrderUrlInvoice.Id);
+            Assert.Equal(0, await s.Page.Locator(".invoice-order-link").CountAsync());
+
+            var safeOrderUrlInvoice = await api.CreateInvoice(s.StoreId, new CreateInvoiceRequest
+            {
+                Amount = 1,
+                Currency = "USD",
+                Metadata = new JObject
+                {
+                    ["orderId"] = "safe-order",
+                    ["orderUrl"] = "https://example.com/order"
+                },
+                Receipt = new InvoiceDataBase.ReceiptOptions { Enabled = true }
+            });
+            await s.GoToUrl($"/i/{safeOrderUrlInvoice.Id}/receipt");
+            await Expect(s.Page.Locator("#StoreLink")).ToHaveAttributeAsync("href", "https://example.com/order");
+            await s.GoToInvoice(safeOrderUrlInvoice.Id);
+            await Expect(s.Page.Locator(".invoice-order-link")).ToHaveAttributeAsync("href", "https://example.com/order");
+
             await s.GoToInvoices(s.StoreId);
             i = await s.CreateInvoice();
             await s.GoToInvoiceCheckout(i);
@@ -2292,6 +2452,27 @@ namespace BTCPayServer.Tests
                 Assert.DoesNotContain("invoice-processing", pageContent);
             });
 
+            // Overpaid receipts show both the original invoice amount and the amount paid.
+            await s.GoToInvoices(s.StoreId);
+            var overpaidInvoice = await s.CreateInvoice(10);
+            await s.GoToInvoiceCheckout(overpaidInvoice);
+            await s.PayInvoice(mine: true, amount: 1m, clickReceipt: true);
+
+            var invoiceAmount = s.Page.Locator(".invoice-summary__invoice-amount");
+            var paidAmount = s.Page.Locator(".invoice-summary__amount-paid");
+            await Expect(invoiceAmount).ToContainTextAsync("Invoice Amount");
+            await Expect(invoiceAmount).ToContainTextAsync("$10.00");
+            await Expect(paidAmount).ToContainTextAsync("Amount Paid");
+            await Expect(paidAmount).ToContainTextAsync("$5,000.00");
+
+            var printPage = s.Page.Context.WaitForPageAsync();
+            await s.Page.Locator(".invoice-receipt__print-link").ClickAsync();
+            await using (await s.SwitchPage(printPage))
+            {
+                await Expect(s.Page.Locator(".invoice-summary__amount-paid")).ToContainTextAsync("$5,000.00");
+                await Expect(s.Page.Locator("#PaymentDetails")).ToContainTextAsync("$10.00");
+            }
+
             // ensure archived invoices are not accessible for logged out users
             await s.Server.PayTester.InvoiceRepository.ToggleInvoiceArchival(s.StoreId, i);
             await s.GoToHome();
@@ -2317,6 +2498,76 @@ namespace BTCPayServer.Tests
                 var title = await s.Page.TitleAsync();
                 Assert.Contains("Page not found", title, StringComparison.OrdinalIgnoreCase);
             });
+        }
+
+        [Fact]
+        public async Task HidesStaleInvoicesFromPublicEndpoints()
+        {
+            await using var s = CreatePlaywrightTester();
+            await s.StartAsync();
+            var ownerEmail = await s.RegisterNewUser(true);
+            await s.CreateNewStore();
+            await s.AddDerivationScheme();
+            await s.GoToInvoices();
+            var invoiceId = await s.CreateInvoice();
+            await s.GoToInvoiceCheckout(invoiceId);
+            await s.GoToHome();
+            await s.Logout();
+
+            async Task AssertStatus(string path, HttpStatusCode expectedStatus)
+            {
+                var response = await s.Page.GotoAsync(s.Link(path));
+                Assert.NotNull(response);
+                Assert.Equal((int)expectedStatus, response.Status);
+            }
+
+            async Task<bool> CanOpenStatusWebSocket()
+            {
+                return await s.Page.EvaluateAsync<bool>(
+                    """
+                    path => new Promise(resolve => {
+                        const url = new URL(path, window.location.href);
+                        url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+                        const socket = new WebSocket(url);
+                        socket.onopen = () => {
+                            socket.close();
+                            resolve(true);
+                        };
+                        socket.onerror = () => resolve(false);
+                    })
+                    """,
+                    $"/i/{invoiceId}/status/ws");
+            }
+
+            var publicPaths = new[]
+            {
+                $"/i/{invoiceId}",
+                $"/i/{invoiceId}/status",
+                $"/i/{invoiceId}/receipt"
+            };
+            foreach (var path in publicPaths)
+                await AssertStatus(path, HttpStatusCode.OK);
+            Assert.True(await CanOpenStatusWebSocket());
+
+            await using (var ctx = s.Server.PayTester.GetService<ApplicationDbContextFactory>().CreateContext())
+            {
+                var invoiceData = await ctx.Invoices.FindAsync(invoiceId);
+                Assert.NotNull(invoiceData);
+                var invoice = invoiceData.GetBlob();
+                invoice.MonitoringExpiration = DateTimeOffset.UtcNow.AddMonths(-1).AddSeconds(-1);
+                invoiceData.SetBlob(invoice);
+                await ctx.SaveChangesAsync();
+            }
+
+            foreach (var path in publicPaths)
+                await AssertStatus(path, HttpStatusCode.NotFound);
+            Assert.False(await CanOpenStatusWebSocket());
+
+            await s.GoToLogin();
+            await s.LogIn(ownerEmail, s.Password);
+            foreach (var path in publicPaths)
+                await AssertStatus(path, HttpStatusCode.OK);
+            Assert.True(await CanOpenStatusWebSocket());
         }
 
         [Fact]

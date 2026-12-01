@@ -12,8 +12,7 @@ using BTCPayServer.Security.Greenfield;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
-using NBitcoin;
-using NBitcoin.DataEncoders;
+using StoreData = BTCPayServer.Data.StoreData;
 
 namespace BTCPayServer.Controllers
 {
@@ -31,11 +30,12 @@ namespace BTCPayServer.Controllers
             });
         }
 
-        [HttpGet("~/api-keys/{id}/view-analysis")]
-        public async Task<IActionResult> APIKeyPermissionAnalysis(string id)
+        [HttpGet("~/api-keys/{apiKeyId}/view-analysis")]
+        public async Task<IActionResult> APIKeyPermissionAnalysis(string apiKeyId)
         {
+            var id = new APIKeyRepository.Selector.ById(apiKeyId);
             var key = await _apiKeyRepository.GetKey(id);
-            if (key == null || key.UserId != _userManager.GetUserId(User))
+            if (key == null || key.UserId != User.GetId())
                 return NotFound();
 
             var allPermissions = key.GetBlob().Permissions;
@@ -67,7 +67,7 @@ namespace BTCPayServer.Controllers
             }
             return View(new ApiKeyPermissionAnalyticsViewModel
             {
-                ApiKey = key.Id,
+                ApiKey = key.Key,
                 Label = key.Label,
                 UsedPermissions = usedPermissions,
                 UnusedPermissions = unusedPermissions,
@@ -75,10 +75,10 @@ namespace BTCPayServer.Controllers
             });
         }
 
-        [HttpGet("~/api-keys/{id}/delete")]
-        public async Task<IActionResult> DeleteAPIKey(string id)
+        [HttpGet("~/api-keys/{apiKeyId}/delete")]
+        public async Task<IActionResult> DeleteAPIKey(string apiKeyId)
         {
-            var key = await _apiKeyRepository.GetKey(id);
+            var key = await _apiKeyRepository.GetKey(new APIKeyRepository.Selector.ById(apiKeyId));
             if (key == null || key.UserId != User.GetId())
             {
                 return NotFound();
@@ -86,15 +86,16 @@ namespace BTCPayServer.Controllers
             return View("Confirm", new ConfirmModel
             {
                 Title = "Delete API key",
-                Description = $"Any application using the API key <strong>{Html.Encode(key.Label ?? key.Id)}<strong> will immediately lose access.",
+                Description = $"Any application using the API key <strong>{Html.Encode(key.Label ?? (key.Prefix + "..."))}<strong> will immediately lose access.",
                 Action = "Delete",
                 ActionName = nameof(DeleteAPIKeyPost)
             });
         }
 
-        [HttpPost("~/api-keys/{id}/delete")]
-        public async Task<IActionResult> DeleteAPIKeyPost(string id)
+        [HttpPost("~/api-keys/{apiKeyId}/delete")]
+        public async Task<IActionResult> DeleteAPIKeyPost(string apiKeyId)
         {
+            var id = new APIKeyRepository.Selector.ById(apiKeyId);
             var key = await _apiKeyRepository.GetKey(id);
             if (key == null || key.UserId != User.GetId())
             {
@@ -145,7 +146,7 @@ namespace BTCPayServer.Controllers
                 .Where(permission => _permissionService.IsValidPolicy(permission.Policy))
                 .ToList();
 
-            if (redirect?.IsAbsoluteUri is false)
+            if (!IsSafeRedirect(redirect))
             {
                 redirect = null;
             }
@@ -164,7 +165,7 @@ namespace BTCPayServer.Controllers
             var existingApiKey = await CheckForMatchingApiKey(requestPermissions, vm);
             if (existingApiKey != null)
             {
-                vm.ApiKey = existingApiKey.Id;
+                vm.ApiKey = existingApiKey.Key;
                 return View("ConfirmAPIKey", vm);
             }
 
@@ -177,6 +178,11 @@ namespace BTCPayServer.Controllers
         [HttpPost("~/api-keys/authorize")]
         public async Task<IActionResult> AuthorizeAPIKey([FromForm] AuthorizeApiKeysViewModel viewModel)
         {
+            if (!IsSafeRedirect(viewModel.RedirectUrl))
+            {
+                viewModel.RedirectUrl = null;
+            }
+
             viewModel = await SetViewModelValues(viewModel);
             AdjustVMForAuthorization(viewModel);
 
@@ -219,7 +225,17 @@ namespace BTCPayServer.Controllers
                 case "confirm":
                     var key = command == "authorize"
                         ? await CreateKey(viewModel, (viewModel.ApplicationIdentifier, viewModel.RedirectUrl?.AbsoluteUri))
-                        : await _apiKeyRepository.GetKey(viewModel.ApiKey);
+                        : await _apiKeyRepository.GetKey(new APIKeyRepository.Selector.ByApiKey(viewModel.ApiKey));
+                    if (key is null)
+                    {
+                        TempData.SetStatusMessageModel(new StatusMessageModel
+                        {
+                            Severity = StatusMessageModel.StatusSeverity.Error,
+                            Message = StringLocalizer["The API key was not found"].Value
+                        });
+                        return RedirectToAction("APIKeys");
+                    }
+                    key.Key ??= viewModel.ApiKey;
 
                     if (viewModel.RedirectUrl != null)
                     {
@@ -230,7 +246,7 @@ namespace BTCPayServer.Controllers
                             FormUrl = viewModel.RedirectUrl.AbsoluteUri,
                             FormParameters =
                             {
-                                { "apiKey", key.Id },
+                                { "apiKey", key.Key },
                                 { "userId", key.UserId },
                             },
                         };
@@ -244,10 +260,10 @@ namespace BTCPayServer.Controllers
                     TempData.SetStatusMessageModel(new StatusMessageModel
                     {
                         Severity = StatusMessageModel.StatusSeverity.Success,
-                        Html = StringLocalizer["API key generated!"].Value + $" <code class='alert-link'>{key.Id}</code>"
+                        Html = StringLocalizer["API key generated!"].Value + $" <code class='alert-link'>{key.Key}</code>"
                     });
 
-                    return RedirectToAction("APIKeys", new { key = key.Id });
+                    return RedirectToAction("APIKeys");
 
                 default:
                     var perms = viewModel.Permissions?.Split(';').ToArray() ?? Array.Empty<string>();
@@ -259,7 +275,7 @@ namespace BTCPayServer.Controllers
                         var existingApiKey = await CheckForMatchingApiKey(requestPermissions, viewModel);
                         if (existingApiKey != null)
                         {
-                            viewModel.ApiKey = existingApiKey.Id;
+                            viewModel.ApiKey = existingApiKey.Key;
                             return View("ConfirmAPIKey", viewModel);
                         }
                     }
@@ -289,10 +305,12 @@ namespace BTCPayServer.Controllers
             TempData.SetStatusMessageModel(new StatusMessageModel
             {
                 Severity = StatusMessageModel.StatusSeverity.Success,
-                Html = StringLocalizer["API key generated!"].Value + $" <code class='alert-link'>{key.Id}</code>"
+                Html = StringLocalizer["API key generated!"].Value + $" <code class='alert-link'>{key.Key}</code>"
             });
             return RedirectToAction("APIKeys");
         }
+
+        private static bool IsSafeRedirect(Uri redirect) => redirect is { IsAbsoluteUri: true } && redirect.Scheme is "http" or "https";
 
         private async Task<APIKeyData> CheckForMatchingApiKey(IEnumerable<Permission> requestedPermissions, AuthorizeApiKeysViewModel vm)
         {
@@ -308,6 +326,8 @@ namespace BTCPayServer.Controllers
             });
             foreach (var key in keys)
             {
+                if (key.Key is null)
+                    continue;
                 var blob = key.GetBlob();
                 if (blob.ApplicationIdentifier != vm.ApplicationIdentifier || blob.ApplicationAuthority != vm.RedirectUrl.AbsoluteUri)
                 {
@@ -323,6 +343,12 @@ namespace BTCPayServer.Controllers
                 {
                     var existing = existingGrouped.SingleOrDefault(grouping => requested.Key == grouping.Key);
                     if (vm.Strict && existing == null)
+                    {
+                        fail = true;
+                        break;
+                    }
+
+                    if (existing == null)
                     {
                         fail = true;
                         break;
@@ -353,7 +379,11 @@ namespace BTCPayServer.Controllers
 
         private void AdjustVMForAuthorization(AuthorizeApiKeysViewModel vm)
         {
-            var permissions = vm.Permissions?.Split(';') ?? Array.Empty<string>();
+            // The store is selected by the user, so any scope requested by the application is ignored
+            var permissions = Permission.ToPermissions(vm.Permissions?.Split(';') ?? Array.Empty<string>())
+                .Select(permission => permission.Policy)
+                .Distinct()
+                .ToArray();
             var permissionsWithStoreIDs = new List<string>();
 
             vm.NeedsStorePermission = vm.SelectiveStores && (permissions.Any(IsStorePolicy) || !vm.Strict);
@@ -399,10 +429,14 @@ namespace BTCPayServer.Controllers
                         continue;
                     }
 
-                    // Set the value to true and adjust the other fields based on the policy type
-                    permissionValue.Value = true;
+                    // Requested permissions are preselected, but unless strict, the user can reject them when authorizing
+                    var isRejected = !vm.Strict && !permissionValue.Value &&
+                                     "authorize".Equals(vm.Command, StringComparison.OrdinalIgnoreCase);
 
-                    if (vm.SelectiveStores && permissionValue.IsStorePolicy &&
+                    // Set the value and adjust the other fields based on the policy type
+                    permissionValue.Value = !isRejected;
+
+                    if (!isRejected && vm.SelectiveStores && permissionValue.IsStorePolicy &&
                         wanted.Any(permission => !string.IsNullOrEmpty(permission.Scope)))
                     {
                         permissionValue.StoreMode = AddApiKeyViewModel.ApiKeyStoreMode.Specific;
@@ -432,7 +466,11 @@ namespace BTCPayServer.Controllers
             {
                 return null;
             }
-            var permissionValueItem = viewModel.PermissionValues.Single(item => item.Permission == permission);
+            var permissionValueItem = viewModel.PermissionValues.FirstOrDefault(item => item.Permission == permission);
+            if (permissionValueItem is null)
+            {
+                return BadRequest();
+            }
             var command = parts[1];
             var storeIndex = parts.Length == 3 ? parts[2] : null;
 
@@ -475,13 +513,9 @@ namespace BTCPayServer.Controllers
 
         private async Task<APIKeyData> CreateKey(AddApiKeyViewModel viewModel, (string appIdentifier, string appAuthority) app = default)
         {
-            var key = new APIKeyData
-            {
-                Id = Encoders.Hex.EncodeData(RandomUtils.GetBytes(20)),
-                Type = APIKeyType.Permanent,
-                UserId = User.GetId(),
-                Label = viewModel.Label,
-            };
+            var key = APIKeyRepository.New();
+            key.UserId = User.GetId();
+            key.Label = viewModel.Label;
             key.SetBlob(new APIKeyBlob
             {
                 Permissions = GetPermissionsFromViewModel(viewModel).Select(p => p.ToString()).Distinct().ToArray(),

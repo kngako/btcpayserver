@@ -2,6 +2,7 @@
 @using BTCPayServer.Abstractions.Contracts
 @using BTCPayServer.Client
 @inject IFileService FileService
+@inject BTCPayServer.Services.PrettyNameProvider PrettyName
 @model CheckoutAppearanceViewModel
 @{
     ViewData.SetLayoutModel(new LayoutModel(nameof(StoreNavPages.CheckoutAppearance), StringLocalizer["Checkout Experience"]).SetCategory(WellKnownCategories.Store));
@@ -94,7 +95,7 @@
                                 <tr>
                                     <td class="border-0 ps-0 align-middle">
                                         <input type="hidden" asp-for="PaymentMethodCriteria[index].PaymentMethod" />
-                                        @PaymentMethodId.Parse(criteria.PaymentMethod).ToString()
+                                        @PrettyName.PrettyName(PaymentMethodId.Parse(criteria.PaymentMethod))
                                     </td>
                                     <td class="border-0">
                                         <select asp-for="PaymentMethodCriteria[index].Type" class="form-select"
@@ -133,6 +134,14 @@
                 </div>
             </h3>
             <div class="settings-section">
+                <div class="form-group d-flex">
+                    <input asp-for="NfcEnabled" type="checkbox" class="btcpay-toggle me-3"/>
+                    <div>
+                        <label asp-for="NfcEnabled" class="form-check-label"></label>
+                        <span asp-validation-for="NfcEnabled" class="text-danger"></span>
+                        <div class="form-text" text-translate="true">Shows a Pay by NFC button on checkout when the customer's device supports it. The card's LNURL-withdraw is submitted to the server, which then fetches it.</div>
+                    </div>
+                </div>
                 <div id="CheckNFC" class="form-group d-none">
                     <button type="button" class="btn btn-outline-secondary" text-translate="true">Check if NFC is supported and enabled on this device</button>
                 </div>
@@ -235,6 +244,10 @@
                 <div class="d-flex my-3">
                     <input asp-for="LazyPaymentMethods" type="checkbox" class="btcpay-toggle me-3" />
                     <label asp-for="LazyPaymentMethods" class="form-check-label"></label>
+                </div>
+                <div class="d-flex my-3">
+                    <input asp-for="AllowZeroAmountInvoices" type="checkbox" class="btcpay-toggle me-3" />
+                    <label asp-for="AllowZeroAmountInvoices" class="form-check-label"></label>
                 </div>
                 <div class="d-flex mt-3">
                     <input asp-for="RedirectAutomatically" type="checkbox" class="btcpay-toggle me-3" />

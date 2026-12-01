@@ -20,6 +20,7 @@ using Microsoft.Playwright;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Xunit;
+using static Microsoft.Playwright.Assertions;
 
 namespace BTCPayServer.Tests
 {
@@ -69,28 +70,38 @@ namespace BTCPayServer.Tests
             await s.ClickPagePrimary();
             await AssertPermission("btcpay.server.canmodifyserversettings");
 
+            // A checked checkbox posts "true,false". Verify that another binding error can redisplay the form.
+            var storePermission = s.Page.Locator("#btcpay\\.store\\.canmodifystoresettings");
+            await storePermission.SetCheckedAsync(true);
+            var storePermissionValueName = await storePermission.GetAttributeAsync("name");
+            var storeModeName = storePermissionValueName!.Replace(".Value", ".StoreMode");
+            var storeMode = s.Page.Locator($"input[name='{storeModeName}']");
+            await storeMode.EvaluateAsync("element => element.value = 'invalid'");
+            await s.ClickPagePrimary();
+            Assert.True(await storePermission.IsCheckedAsync());
+            await storeMode.EvaluateAsync("element => element.value = 'AllStores'");
+
             //server management should show now
             await s.Page.SetCheckedAsync("#btcpay\\.server\\.canmodifyserversettings", true);
             await s.Page.SetCheckedAsync("#btcpay\\.store\\.canmodifystoresettings", true);
             await s.Page.SetCheckedAsync("#btcpay\\.user\\.canviewprofile", true);
             await s.ClickPagePrimary();
-            var superApiKey = await (await s.FindAlertMessage()).Locator("code").TextContentAsync();
+            var superApiKey = new APIKeyRepository.Selector.ByApiKey(await (await s.FindAlertMessage()).Locator("code").TextContentAsync());
 
             //this api key has access to everything
             await TestApiAgainstAccessToken(superApiKey, tester, user, Policies.CanModifyServerSettings, Policies.CanModifyStoreSettings,
                 Policies.CanViewProfile);
-
             await s.ClickPagePrimary();
             await s.Page.SetCheckedAsync("#btcpay\\.server\\.canmodifyserversettings", true);
             await s.ClickPagePrimary();
-            var serverOnlyApiKey = await (await s.FindAlertMessage()).Locator("code").TextContentAsync();
+            var serverOnlyApiKey = new APIKeyRepository.Selector.ByApiKey(await (await s.FindAlertMessage()).Locator("code").TextContentAsync());
             await TestApiAgainstAccessToken(serverOnlyApiKey, tester, user,
                 Policies.CanModifyServerSettings);
 
             await s.ClickPagePrimary();
             await s.Page.SetCheckedAsync("#btcpay\\.store\\.canmodifystoresettings", true);
             await s.ClickPagePrimary();
-            var allStoreOnlyApiKey = await (await s.FindAlertMessage()).Locator("code").TextContentAsync();
+            var allStoreOnlyApiKey = new APIKeyRepository.Selector.ByApiKey(await (await s.FindAlertMessage()).Locator("code").TextContentAsync());
             await TestApiAgainstAccessToken(allStoreOnlyApiKey, tester, user,
                 Policies.CanModifyStoreSettings);
 
@@ -103,13 +114,13 @@ namespace BTCPayServer.Tests
             getPermissionValueIndex = getPermissionValueIndex!.Replace(".Permission", ".SpecificStores[0]");
             await s.Page.SelectOptionAsync($"[name='{getPermissionValueIndex}']", user.StoreId);
             await s.ClickPagePrimary();
-            var selectiveStoreApiKey = await (await s.FindAlertMessage()).Locator("code").TextContentAsync();
+            var selectiveStoreApiKey = new APIKeyRepository.Selector.ByApiKey(await (await s.FindAlertMessage()).Locator("code").TextContentAsync());
             await TestApiAgainstAccessToken(selectiveStoreApiKey, tester, user,
                 Permission.Create(Policies.CanModifyStoreSettings, user.StoreId).ToString());
 
             await s.ClickPagePrimary(); // New API key
             await s.ClickPagePrimary(); // Generate
-            var noPermissionsApiKey = await (await s.FindAlertMessage()).Locator("code").TextContentAsync();
+            var noPermissionsApiKey = new APIKeyRepository.Selector.ByApiKey(await (await s.FindAlertMessage()).Locator("code").TextContentAsync());
             await TestApiAgainstAccessToken(noPermissionsApiKey, tester, user);
             await Assert.ThrowsAnyAsync<HttpRequestException>(async () =>
             {
@@ -176,6 +187,26 @@ namespace BTCPayServer.Tests
             await TestApiAgainstAccessToken(accessToken, tester, user,
                 (await apiKeyRepo.GetKey(accessToken)).GetBlob().Permissions);
 
+            // An application-provided store scope must not bypass the user's store selection
+            authUrl = BTCPayServerClient.GenerateAuthorizeUri(s.ServerUri,
+                new[] { $"{Policies.CanModifyStoreSettings}:otherstore" }, selectiveStores: true,
+                applicationDetails: (null, new Uri(callbackUrl))).ToString();
+            await s.GoToUrl(authUrl);
+            await Expect(s.Page.Locator("select#StoreId")).ToHaveCountAsync(1);
+
+            authUrl = BTCPayServerClient.GenerateAuthorizeUri(s.ServerUri,
+                new[] { Policies.CanModifyStoreSettings, $"{Policies.CanModifyStoreSettings}:otherstore" }, selectiveStores: true,
+                applicationDetails: (null, new Uri(callbackUrl))).ToString();
+            await s.GoToUrl(authUrl);
+            await s.Page.SelectOptionAsync("#StoreId", user.StoreId);
+            await s.Page.Locator("#continue").ClickAsync();
+            await s.Page.Locator("#consent-yes").ClickAsync();
+            await Expect(s.Page).ToHaveURLAsync(callbackUrl);
+
+            accessToken = await GetAccessTokenFromCallbackResult(s);
+            Assert.Equal(new[] { Permission.Create(Policies.CanModifyStoreSettings, user.StoreId).ToString() },
+                (await apiKeyRepo.GetKey(accessToken)).GetBlob().Permissions);
+
             authUrl = BTCPayServerClient.GenerateAuthorizeUri(s.ServerUri,
                 new[] { Policies.CanModifyStoreSettings, Policies.CanModifyServerSettings }, false, true, (null, new Uri(callbackUrl))).ToString();
 
@@ -198,6 +229,9 @@ namespace BTCPayServer.Tests
             Assert.Equal(callbackUrl, s.Page.Url);
 
             accessToken = await GetAccessTokenFromCallbackResult(s);
+            // The permission the user rejected isn't granted
+            Assert.Equal(new[] { Permission.Create(Policies.CanModifyStoreSettings, user.StoreId).ToString() },
+                (await apiKeyRepo.GetKey(accessToken)).GetBlob().Permissions);
             await TestApiAgainstAccessToken(accessToken, tester, user,
                 (await apiKeyRepo.GetKey(accessToken)).GetBlob().Permissions);
 
@@ -263,6 +297,78 @@ namespace BTCPayServer.Tests
             Assert.Contains("There are no associated permissions to the API key being requested", emptyPageContent);
         }
 
+        [Fact]
+        [Trait("Playwright", "Playwright-2")]
+        public async Task CanRejectSelectiveStoreApiKeyPermission()
+        {
+            await using var s = CreatePlaywrightTester();
+            await s.StartAsync();
+
+            var user = s.Server.NewAccount();
+            await user.GrantAccessAsync();
+            await user.MakeAdmin(false);
+            await s.GoToLogin();
+            await s.LogIn(user.RegisterDetails.Email, user.RegisterDetails.Password);
+
+            const string applicationIdentifier = "selective-permission-test";
+            var callbackUrl = s.ServerUri + "postredirect-callback-test";
+            var requestedPermissions = new[] { Policies.CanModifyStoreSettings, Policies.CanViewProfile };
+            var authUrl = BTCPayServerClient.GenerateAuthorizeUri(s.ServerUri, requestedPermissions,
+                strict: false, selectiveStores: true,
+                applicationDetails: (applicationIdentifier, new Uri(callbackUrl))).ToString();
+
+            await s.GoToUrl(authUrl);
+            await s.Page.SelectOptionAsync("#StoreId", user.StoreId);
+            await s.Page.Locator("#continue").ClickAsync();
+            await s.Page.SetCheckedAsync("#btcpay\\.store\\.canmodifystoresettings", false);
+            await s.Page.Locator("#consent-yes").ClickAsync();
+            await s.Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+
+            var apiKeyRepo = s.Server.PayTester.GetService<APIKeyRepository>();
+            var accessToken = await GetAccessTokenFromCallbackResult(s);
+            var permissions = (await apiKeyRepo.GetKey(accessToken)).GetBlob().Permissions;
+            Assert.Equal(new[] { Policies.CanViewProfile }, permissions);
+
+            // An existing key without every requested permission is not sufficient. Show consent again so the
+            // user can decide whether to grant the newly requested permission.
+            await s.GoToUrl(authUrl);
+            Assert.Equal(1, await s.Page.Locator("select#StoreId").CountAsync());
+            Assert.DoesNotContain("previously generated the API Key", await s.Page.ContentAsync());
+
+            await s.Page.SelectOptionAsync("#StoreId", user.StoreId);
+            await s.Page.Locator("#continue").ClickAsync();
+            await s.Page.Locator("#consent-yes").ClickAsync();
+            await s.Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+
+            accessToken = await GetAccessTokenFromCallbackResult(s);
+            permissions = (await apiKeyRepo.GetKey(accessToken)).GetBlob().Permissions;
+            Assert.Contains(Policies.CanViewProfile, permissions);
+            Assert.Contains(Permission.Create(Policies.CanModifyStoreSettings, user.StoreId).ToString(), permissions);
+        }
+
+        [Fact]
+        [Trait("Playwright", "Playwright-2")]
+        public async Task CannotSubmitCommandForMissingApiKeyPermission()
+        {
+            await using var s = CreatePlaywrightTester();
+            await s.StartAsync();
+
+            var user = s.Server.NewAccount();
+            await user.GrantAccessAsync();
+            await s.GoToLogin();
+            await s.LogIn(user.RegisterDetails.Email, user.RegisterDetails.Password);
+            await s.GoToProfile(ManageNavPages.APIKeys);
+            await s.ClickPagePrimary();
+
+            const string permission = Policies.CanModifyStoreSettings;
+            await s.Page.Locator($"input[value='{permission}']").EvaluateAsync("element => element.remove()");
+            var response = await s.Page.RunAndWaitForResponseAsync(
+                () => s.Page.Locator($"button[value='{permission}:change-store-mode']").ClickAsync(),
+                response => response.Request.Method == "POST");
+
+            Assert.Equal(StatusCodes.Status400BadRequest, response.Status);
+        }
+
 
         [Fact]
         [Trait("Playwright", "Playwright-2")]
@@ -283,8 +389,7 @@ namespace BTCPayServer.Tests
             await s.ClickPagePrimary();
             var apiKey = await (await s.FindAlertMessage()).Locator("code").TextContentAsync();
 
-            await s.GoToUrl($"api-keys/{apiKey}/view-analysis");
-            await s.Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+            await s.Page.Locator(".api-key-list__view-usage").ClickAsync();
 
             var cards = await s.Page.Locator(".display-6.fw-bold").AllTextContentsAsync();
             Assert.Equal("2", cards[0].Trim());
@@ -349,19 +454,20 @@ namespace BTCPayServer.Tests
             await s.GoToProfile(ManageNavPages.APIKeys);
             await s.ClickPagePrimary();
             await s.ClickPagePrimary();
-            var user1ApiKey = await (await s.FindAlertMessage()).Locator("code").TextContentAsync();
+            var user1ApiKeyId =　new APIKeyRepository.Selector.ByApiKey( await (await s.FindAlertMessage()).Locator("code").TextContentAsync()).GetId();
             await s.Logout();
 
             await s.GoToLogin();
             await s.LogIn(user2.RegisterDetails.Email, user2.RegisterDetails.Password);
-            await s.GoToUrl($"api-keys/{user1ApiKey}/view-analysis", true);
+            await s.GoToUrl($"api-keys/{user1ApiKeyId}/view-analysis", true);
             await s.Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
             Assert.Contains("404", await s.Page.ContentAsync());
         }
 
-        async Task TestApiAgainstAccessToken(string accessToken, ServerTester tester, TestAccount testAccount,
+        async Task TestApiAgainstAccessToken(APIKeyRepository.Selector.ByApiKey selector, ServerTester tester, TestAccount testAccount,
             params string[] expectedPermissionsArr)
         {
+            var accessToken = selector.ApiKey;
             var expectedPermissions = Permission.ToPermissions(expectedPermissionsArr).ToArray();
             var apikeydata = await TestApiAgainstAccessToken<ApiKeyData>(accessToken, $"api/v1/api-keys/current", tester.PayTester.HttpClient);
             var permissions = apikeydata.Permissions;
@@ -532,11 +638,11 @@ namespace BTCPayServer.Tests
             return JsonConvert.DeserializeObject<T>(rawJson);
         }
 
-        private async Task<string> GetAccessTokenFromCallbackResult(PlaywrightTester tester)
+        private async Task<APIKeyRepository.Selector.ByApiKey> GetAccessTokenFromCallbackResult(PlaywrightTester tester)
         {
             var source = await tester.Page.Locator("body").TextContentAsync();
             var json = JObject.Parse(source ?? "{}");
-            return json.GetValue("apiKey")!.Value<string>();
+            return new(json.GetValue("apiKey")!.Value<string>());
         }
     }
 
@@ -602,6 +708,7 @@ namespace BTCPayServer.Tests
     {
         [HttpPost]
         [Route("postredirect-callback-test")]
+        [IgnoreAntiforgeryToken]
         public ActionResult PostRedirectCallbackTestpage(IFormCollection data)
         {
             var list = data.Keys.Aggregate(new Dictionary<string, string>(), (res, key) =>

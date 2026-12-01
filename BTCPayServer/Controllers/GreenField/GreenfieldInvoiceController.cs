@@ -181,6 +181,13 @@ namespace BTCPayServer.Controllers.Greenfield
                 ModelState.AddModelError(nameof(request.Amount), $"The amount should less than {GreenfieldConstants.MaxAmount}.");
             }
             request.Checkout ??= new CreateInvoiceRequest.CheckoutOptions();
+            if (!string.IsNullOrEmpty(request.Checkout.RedirectURL) &&
+                (!Uri.TryCreate(request.Checkout.RedirectURL, UriKind.Absolute, out var redirectUri) ||
+                 redirectUri.Scheme is not ("http" or "https")))
+            {
+                request.AddModelError(invoiceRequest => invoiceRequest.Checkout.RedirectURL,
+                    "The redirect URL must be an absolute HTTP or HTTPS URL.", this);
+            }
             if (request.Checkout.PaymentMethods?.Any() is true)
             {
                 for (int i = 0; i < request.Checkout.PaymentMethods.Length; i++)
@@ -239,7 +246,7 @@ namespace BTCPayServer.Controllers.Greenfield
             }
         }
 
-        [Authorize(Policy = Policies.CanModifyInvoices,
+        [Authorize(Policy = Policies.CanManageInvoiceStatus,
             AuthenticationSchemes = AuthenticationSchemes.Greenfield)]
         [HttpPost("~/api/v1/stores/{storeId}/invoices/{invoiceId}/status")]
         [HttpPost("~/api/v1/invoices/{invoiceId}/status")]
@@ -384,16 +391,7 @@ namespace BTCPayServer.Controllers.Greenfield
             if (!ModelState.IsValid || paymentPrompt is null || payoutMethodIds.Count == 0)
                 return this.CreateValidationError(ModelState);
 
-            var accounting = paymentPrompt.Calculate();
-            var cryptoPaid = accounting.Paid;
-            var dueAmount = accounting.TotalDue;
-
-            // If no payment, but settled and marked, assume it has been fully paid
-            if (cryptoPaid is 0 && invoice is { Status: InvoiceStatus.Settled, ExceptionStatus: InvoiceExceptionStatus.Marked })
-            {
-                cryptoPaid = accounting.TotalDue;
-                dueAmount = 0;
-            }
+            var (cryptoPaid, dueAmount) = paymentPrompt.CalculateRefundableAmounts();
             var cdCurrency = _currencyNameTable.GetCurrencyData(invoice.Currency, true);
             var paidCurrency = Math.Round(cryptoPaid * paymentPrompt.Rate, cdCurrency.Divisibility);
             var rateResult = await _rateProvider.FetchRate(
@@ -421,6 +419,10 @@ namespace BTCPayServer.Controllers.Greenfield
             {
                 ModelState.AddModelError(nameof(request.SubtractPercentage), "Percentage must be a numeric value between 0 and 100");
             }
+            if (paidAmount <= 0 && request.RefundVariant is RefundVariant.RateThen or RefundVariant.CurrentRate or RefundVariant.Fiat)
+            {
+                ModelState.AddModelError(nameof(request.RefundVariant), "There are no settled payments to refund");
+            }
             if (!ModelState.IsValid)
             {
                 return this.CreateValidationError(ModelState);
@@ -436,6 +438,12 @@ namespace BTCPayServer.Controllers.Greenfield
                     break;
 
                 case RefundVariant.CurrentRate:
+                    if (rateResult.BidAsk is null)
+                    {
+                        ModelState.AddModelError(nameof(request.RefundVariant),
+                            $"Impossible to fetch rate: {rateResult.EvaluatedRule}");
+                        return this.CreateValidationError(ModelState);
+                    }
                     createPullPayment.Currency = paymentPrompt.Currency;
                     createPullPayment.Amount = Math.Round(paidCurrency / rateResult.BidAsk.Bid, appliedDivisibility);
                     createPullPayment.AutoApproveClaims = true;
@@ -452,6 +460,10 @@ namespace BTCPayServer.Controllers.Greenfield
                     if (invoice.ExceptionStatus != InvoiceExceptionStatus.PaidOver)
                     {
                         ModelState.AddModelError(nameof(request.RefundVariant), "Invoice is not overpaid");
+                    }
+                    else if (Math.Round(paidAmount - dueAmount, appliedDivisibility) <= 0)
+                    {
+                        ModelState.AddModelError(nameof(request.RefundVariant), "The overpaid amount has not settled yet");
                     }
                     if (!ModelState.IsValid)
                     {
@@ -503,6 +515,11 @@ namespace BTCPayServer.Controllers.Greenfield
                 var reduceByAmount = createPullPayment.Amount * (request.SubtractPercentage / 100);
                 createPullPayment.Amount = Math.Round(createPullPayment.Amount - reduceByAmount, appliedDivisibility);
             }
+            if (createPullPayment.Amount <= 0)
+            {
+                ModelState.AddModelError(nameof(request.RefundVariant), "Refund amount must be greater than 0");
+                return this.CreateValidationError(ModelState);
+            }
 
             createPullPayment.AutoApproveClaims = createPullPayment.AutoApproveClaims && (await _authorizationService.AuthorizeAsync(User, storeId ,Policies.CanCreatePullPayments)).Succeeded;
             var ppId = await _pullPaymentService.CreateRefundPullPayment(store, createPullPayment, invoice.Id);
@@ -528,21 +545,12 @@ namespace BTCPayServer.Controllers.Greenfield
             if (paymentPrompt == null)
                 return this.CreateAPIError("invalid-payment-method", "Invalid payment method");
 
-            var accounting = paymentPrompt.Calculate();
-            var cryptoPaid = accounting.Paid;
-            var dueAmount = accounting.TotalDue;
-
-            // If no payment, but settled and marked, assume it has been fully paid
-            if (cryptoPaid is 0 && invoice is { Status: InvoiceStatus.Settled, ExceptionStatus: InvoiceExceptionStatus.Marked })
-            {
-                cryptoPaid = accounting.TotalDue;
-                dueAmount = 0;
-            }
+            var (cryptoPaid, dueAmount) = paymentPrompt.CalculateRefundableAmounts();
 
             var paymentMethodCurrency = paymentPrompt.Currency;
 
             var isPaidOver = invoice.ExceptionStatus == InvoiceExceptionStatus.PaidOver;
-            decimal? overpaidAmount = isPaidOver ? Math.Round(cryptoPaid - dueAmount, paymentPrompt.Divisibility) : null;
+            decimal? overpaidAmount = isPaidOver ? Math.Max(0, Math.Round(cryptoPaid - dueAmount, paymentPrompt.Divisibility)) : null;
             var cdCurrency = _currencyNameTable.GetCurrencyData(invoice.Currency, true);
 
             var paidAmount = Math.Round(cryptoPaid * paymentPrompt.Rate, cdCurrency.Divisibility);

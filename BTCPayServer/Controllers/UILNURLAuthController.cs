@@ -97,7 +97,7 @@ namespace BTCPayServer
                 return Task.FromResult<IActionResult>(Ok());
             }
 
-            return Task.FromResult<IActionResult>(NotFound());
+            return Task.FromResult<IActionResult>(NoContent());
         }
 
         [HttpGet("register-callback")]
@@ -117,13 +117,25 @@ namespace BTCPayServer
             });
         }
 
+        [HttpGet("register/complete")]
+        public IActionResult CreateComplete()
+        {
+            TempData.SetStatusMessageModel(new StatusMessageModel
+            {
+                Severity = StatusMessageModel.StatusSeverity.Success,
+                Message = StringLocalizer["The lightning node will now act as a security device for your account"].Value
+            });
+
+            return RedirectToList();
+        }
+
 
         [HttpGet("login-check")]
         [AllowAnonymous]
         public async Task<IActionResult> LoginCheck()
         {
             var user = await _signInManager.GetTwoFactorAuthenticationUserAsync();
-            return _lnurlAuthService.LoginStore.ContainsKey(user?.Id ?? "") ? Ok() : NotFound();
+            return _lnurlAuthService.LoginStore.ContainsKey(user?.Id ?? "") ? Ok() : NoContent();
         }
 
         [HttpGet("login-callback")]
@@ -144,17 +156,8 @@ namespace BTCPayServer
         }
 
         [NonAction]
-        public ActionResult RedirectToList(string successMessage = null)
+        public ActionResult RedirectToList()
         {
-            if (successMessage != null)
-            {
-                TempData.SetStatusMessageModel(new StatusMessageModel
-                {
-                    Severity = StatusMessageModel.StatusSeverity.Success,
-                    Html = successMessage
-                });
-            }
-
             return RedirectToAction("TwoFactorAuthentication", "UIManage");
         }
     }

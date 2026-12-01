@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
@@ -120,6 +119,7 @@ public class UIStoreOnChainWalletsController(
 
     [HttpPost("{storeId}/onchain/{cryptoCode}/modify")]
     [HttpPost("{storeId}/onchain/{cryptoCode}/import/{method:regex(^(hardware|file|xpub|scan|seed)$)}")]
+    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> UpdateWallet(
         WalletSetupViewModel vm,
         [FromRoute] string storeId = null,
@@ -209,7 +209,7 @@ public class UIStoreOnChainWalletsController(
         {
             try
             {
-                strategy = handler.ParsePaymentMethodConfig(JToken.Parse(_dataProtector.UnprotectString(vm.Config)));
+                strategy = handler.ParsePaymentMethodConfig(JsonParser.ParseToken(_dataProtector.UnprotectString(vm.Config)));
             }
             catch
             {
@@ -603,7 +603,7 @@ public class UIStoreOnChainWalletsController(
                 var successMessage = "Wallet settings successfully updated.";
                 if (enabledChanged)
                 {
-                    eventAggregator.Publish(new WalletChangedEvent { WalletId = new WalletId(vm.StoreId, vm.CryptoCode) });
+                    eventAggregator.Publish(new WalletChangedEvent { WalletId = new WalletId(vm.StoreId, network.CryptoCode) });
                     successMessage += $" {vm.CryptoCode} on-chain payments are now {(vm.Enabled ? "enabled" : "disabled")} for this store.";
                 }
 
@@ -612,7 +612,7 @@ public class UIStoreOnChainWalletsController(
                     var config = store.GetPaymentMethodConfig<DerivationSchemeSettings>(PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode), paymentMethodHandlerDictionary);
                     if (config?.IsHotWallet is not true)
                     {
-                        successMessage += " However, PayJoin will not work, as this isn't a <a href='https://docs.btcpayserver.org/HotWallet/' class='alert-link' target='_blank'>hot wallet</a>.";
+                        successMessage += " However, PayJoin will not work, as this isn't a <a href='https://docs.btcpayserver.org/Users/#set-up-a-wallet' class='alert-link' target='_blank'>hot wallet</a>.";
                     }
                 }
 
@@ -720,6 +720,7 @@ public class UIStoreOnChainWalletsController(
     }
 
     [HttpPost("{storeId}/onchain/{cryptoCode}/delete")]
+    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> ConfirmDeleteWallet([FromRoute] string storeId, [FromRoute] string cryptoCode)
     {
         var checkResult = IsAvailable(cryptoCode, out var store, out var network);
@@ -737,7 +738,7 @@ public class UIStoreOnChainWalletsController(
         store.SetPaymentMethodConfig(PaymentTypes.CHAIN.GetPaymentMethodId(network.CryptoCode), null);
 
         await storeRepo.UpdateStore(store);
-        eventAggregator.Publish(new WalletChangedEvent { WalletId = new WalletId(storeId, cryptoCode) });
+        eventAggregator.Publish(new WalletChangedEvent { WalletId = new WalletId(store.Id, network.CryptoCode) });
 
         TempData[WellKnownTempData.SuccessMessage] =
             $"On-Chain payment for {network.CryptoCode} has been removed.";
@@ -814,8 +815,7 @@ public class UIStoreOnChainWalletsController(
     public static DerivationSchemeSettings ParseDerivationStrategy(string derivationScheme, BTCPayNetwork network)
     {
         var parser = new DerivationSchemeParser(network);
-        var isOD = Regex.Match(derivationScheme, @"\(.*?\)");
-        if (isOD.Success)
+        if (DerivationSchemeParser.MaybeOD(derivationScheme))
         {
             return parser.ParseOD(derivationScheme);
         }

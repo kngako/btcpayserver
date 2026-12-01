@@ -34,6 +34,7 @@ namespace BTCPayServer.Plugins.PayButton.Controllers
         [IgnoreAntiforgeryToken]
         [EnableCors(CorsPolicies.All)]
         [Route("api/v1/invoices")]
+        [RateLimitsFilter(ZoneLimits.PublicInvoices, Scope = RateLimitsScope.RemoteAddress)]
         public async Task<IActionResult> PayButtonHandle(PayButtonViewModel model)
         {
             return await PayButtonHandle(model, CancellationToken.None);
@@ -82,9 +83,8 @@ namespace BTCPayServer.Plugins.PayButton.Controllers
                 }, store, HttpContext.Request.GetAbsoluteRoot(),
                 entityManipulator: (entity) =>
                 {
-                    entity.NotificationEmail = model.NotifyEmail;
                     entity.NotificationURLTemplate = model.ServerIpn;
-                    entity.FullNotifications = true;
+                    entity.FullNotifications = !string.IsNullOrEmpty(model.ServerIpn);
                 },
                 cancellationToken: cancellationToken);
             }

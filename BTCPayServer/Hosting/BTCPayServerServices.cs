@@ -2,6 +2,7 @@ using System;
 using System.Linq;
 using System.Net.Http;
 using System.Threading;
+using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Contracts;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Abstractions.Models;
@@ -61,12 +62,10 @@ using BTCPayServer.Services.Reporting;
 using BTCPayServer.Services.WalletFileParsing;
 using BTCPayServer.Payments.LNURLPay;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Client;
 using BTCPayServer.Lightning.LNDhub;
 using BTCPayServer.Payouts;
-using BTCPayServer.Plugins.Bitcoin;
 using ExchangeSharp;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
@@ -132,8 +131,19 @@ namespace BTCPayServer.Hosting
             services.AddSingleton<Func<HttpClient, ILightningConnectionStringHandler>>(client =>
                 new LndHubConnectionStringHandler(client));
             services.TryAddSingleton<LightningClientFactoryService>();
+            services.AddHttpClient(LightningClientFactoryService.NamedClient)
+                .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+            services.AddHttpClient(LightningClientFactoryService.SafeNamedClient)
+                .UseSSRFProtection()
+                .ConfigurePrimaryHttpMessageHandler((handler, _) =>
+                    ((SocketsHttpHandler)handler).AllowAutoRedirect = false);
             services.AddHttpClient(LightningClientFactoryService.OnionNamedClient)
-                .ConfigurePrimaryHttpMessageHandler<Socks5HttpClientHandler>();
+                .ConfigurePrimaryHttpMessageHandler(sp =>
+                {
+                    var handler = ActivatorUtilities.CreateInstance<Socks5HttpClientHandler>(sp);
+                    handler.AllowAutoRedirect = false;
+                    return handler;
+                });
 
 
             services.TryAddSingleton<InvoicePaymentNotification>();
@@ -291,47 +301,8 @@ namespace BTCPayServer.Hosting
             services.AddSingleton<IPluginHookService, PluginHookService>(provider => provider.GetService<PluginHookService>());
             services.TryAddTransient<Safe>();
             services.TryAddTransient<DisplayFormatter>();
-            services.TryAddSingleton<Ganss.Xss.HtmlSanitizer>(o =>
-            {
-                var htmlSanitizer = new Ganss.Xss.HtmlSanitizer();
-
-                htmlSanitizer.RemovingAtRule += (sender, args) =>
-                {
-                };
-                htmlSanitizer.RemovingTag += (sender, args) =>
-                {
-                    if (args.Tag.TagName.Equals("img", StringComparison.InvariantCultureIgnoreCase))
-                    {
-                        if (!args.Tag.ClassList.Contains("img-fluid"))
-                        {
-                            args.Tag.ClassList.Add("img-fluid");
-                        }
-
-                        args.Cancel = true;
-                    }
-                };
-
-                htmlSanitizer.RemovingAttribute += (sender, args) =>
-                {
-                    if (args.Tag.TagName.Equals("img", StringComparison.InvariantCultureIgnoreCase) &&
-                        args.Attribute.Name.Equals("src", StringComparison.InvariantCultureIgnoreCase) &&
-                        args.Reason == Ganss.Xss.RemoveReason.NotAllowedUrlValue)
-                    {
-                        args.Cancel = true;
-                    }
-                };
-                htmlSanitizer.RemovingStyle += (sender, args) => { args.Cancel = true; };
-                htmlSanitizer.AllowedAttributes.Add("class");
-                htmlSanitizer.AllowedTags.Add("iframe");
-                htmlSanitizer.AllowedTags.Add("style");
-                htmlSanitizer.AllowedTags.Remove("img");
-                htmlSanitizer.AllowedAttributes.Add("webkitallowfullscreen");
-                htmlSanitizer.AllowedAttributes.Add("allowfullscreen");
-                htmlSanitizer.AllowedSchemes.Add("mailto");
-                htmlSanitizer.AllowedSchemes.Add("bitcoin");
-                htmlSanitizer.AllowedSchemes.Add("lightning");
-                return htmlSanitizer;
-            });
+            services.TryAddSingleton<Ganss.Xss.HtmlSanitizer>(_ => HtmlSanitizerFactory.Create());
+            services.TryAddSingleton<RichTextHtmlSanitizer>(_ => new RichTextHtmlSanitizer(HtmlSanitizerFactory.CreateRichText()));
 
             services.AddSingleton<TransactionLinkProviders>();
             services.TryAddSingleton<LightningConfigurationProvider>();
@@ -366,8 +337,7 @@ namespace BTCPayServer.Hosting
 
             services.AddSingleton<Services.NBXplorerConnectionFactory>();
             services.AddSingleton<IHostedService, Services.NBXplorerConnectionFactory>(o => o.GetRequiredService<Services.NBXplorerConnectionFactory>());
-            services.AddSingleton<HostedServices.CheckConfigurationHostedService>();
-            services.AddSingleton<IHostedService, HostedServices.CheckConfigurationHostedService>(o => o.GetRequiredService<CheckConfigurationHostedService>());
+            services.AddSingleton<Services.ProcessRunner>();
             services.AddSingleton<IHostedService, PeriodicTaskLauncherHostedService>();
             services.AddScheduledTask<GithubVersionFetcher>(TimeSpan.FromDays(1));
 
@@ -387,8 +357,12 @@ namespace BTCPayServer.Hosting
             services.AddSingleton<Dictionary<PaymentMethodId, ICheckoutModelExtension>>(o =>
                 o.GetRequiredService<IEnumerable<ICheckoutModelExtension>>().ToDictionary(o => o.PaymentMethodId, o => o));
 
-            services.AddHttpClient(LightningLikePayoutHandler.LightningLikePayoutHandlerOnionNamedClient)
+            services.AddHttpClient(LightningLikePayoutHandler.LightningLikePayoutHandlerOnionNamedClient,
+                    httpClient => httpClient.MaxResponseContentBufferSize = LightningLikePayoutHandler.MaxLNURLResponseSize)
                 .ConfigurePrimaryHttpMessageHandler<Socks5HttpClientHandler>();
+            services.AddHttpClient(LightningLikePayoutHandler.LightningLikePayoutHandlerClearnetNamedClient,
+                    httpClient => httpClient.MaxResponseContentBufferSize = LightningLikePayoutHandler.MaxLNURLResponseSize)
+                .UseSSRFProtection();
             services.AddSingleton<HostedServices.PullPaymentHostedService>();
             services.AddSingleton<IHostedService, HostedServices.PullPaymentHostedService>(o => o.GetRequiredService<PullPaymentHostedService>());
 
@@ -412,6 +386,24 @@ namespace BTCPayServer.Hosting
             services.AddSingleton<IHostedService, NBXplorerWaiters>();
             services.AddSingleton<IHostedService, InvoiceEventSaverService>();
             services.AddSingleton<IHostedService, InvoiceWatcher>();
+            services.AddScheduledDbScript("API Key Cleanup",
+                """
+                WITH expired_api_keys AS (
+                    SELECT "Id"
+                    FROM "ApiKeys"
+                    WHERE "Key" IS NOT NULL
+                      AND ("CreatedAt" IS NULL OR "CreatedAt" < @now - INTERVAL '5 minutes')
+                    ORDER BY "CreatedAt" NULLS FIRST
+                    LIMIT 1000
+                ),
+                cleaned_api_keys AS (
+                    UPDATE "ApiKeys"
+                    SET "Key" = NULL
+                    WHERE "Id" IN (SELECT "Id" FROM expired_api_keys)
+                    RETURNING 1
+                )
+                SELECT COUNT(*) FROM cleaned_api_keys;
+                """);
             services.AddScheduledDbScript("Invoice Cleanup",
                 """
                 WITH useless_invoices AS (
@@ -449,6 +441,7 @@ namespace BTCPayServer.Hosting
 
             services.AddSingleton<INotificationHandler, NewVersionNotification.Handler>();
             services.AddSingleton<INotificationHandler, NewUserRequiresApprovalNotification.Handler>();
+            services.AddSingleton<INotificationHandler, StoreInvitationNotification.Handler>();
             services.AddSingleton<INotificationHandler, InvoiceEventNotification.Handler>();
             services.AddSingleton<INotificationHandler, PayoutNotification.Handler>();
             services.AddSingleton<INotificationHandler, ExternalPayoutTransactionNotification.Handler>();
@@ -524,10 +517,15 @@ namespace BTCPayServer.Hosting
                     new PermissionDisplay("Create an invoice", "Allows creating new invoices."),
                     new PermissionDisplay("Create an invoice", "Allows creating new invoices on the selected stores.")),
                 new PolicyDefinition(
+                    Policies.CanManageInvoiceStatus,
+                    new PermissionDisplay("Manage invoice status", "Allows viewing invoices and marking them as settled or invalid."),
+                    new PermissionDisplay("Manage invoice status", "Allows viewing invoices and marking them as settled or invalid on the selected stores."),
+                    new[] { Policies.CanViewInvoices }),
+                new PolicyDefinition(
                     Policies.CanModifyInvoices,
                     new PermissionDisplay("Modify invoices", "Allows viewing and modifying invoices."),
                     new PermissionDisplay("Modify invoices", "Allows viewing and modifying invoices on the selected stores."),
-                    new[] { Policies.CanViewInvoices, Policies.CanCreateInvoice, Policies.CanCreateLightningInvoiceInStore }),
+                    new[] { Policies.CanViewInvoices, Policies.CanCreateInvoice, Policies.CanManageInvoiceStatus, Policies.CanCreateLightningInvoiceInStore }),
                 new PolicyDefinition(
                     Policies.CanModifyWebhooks,
                     new PermissionDisplay("Modify stores webhooks", "Allows modifying the webhooks of all your stores."),
@@ -674,6 +672,7 @@ namespace BTCPayServer.Hosting
                          { "GBP", "kraken" },
                          { "CHF", "kraken" },
                          { "GTQ", "bitpay" },
+                         { "CLF", "bitpay" },
                          { "COP", "yadio" },
                          { "ARS", "yadio" },
                          { "JPY", "bitbank" },
@@ -728,6 +727,11 @@ namespace BTCPayServer.Hosting
 
             // Handmade providers
             services.AddRateProvider<HitBTCRateProvider>();
+            services.AddHttpClient(nameof(KrakenExchangeRateProvider))
+                .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler
+                {
+                    AutomaticDecompression = System.Net.DecompressionMethods.All
+                });
             services.AddRateProvider<KrakenExchangeRateProvider>();
             services.AddRateProvider<ByllsRateProvider>();
             services.AddRateProvider<BudaRateProvider>();
@@ -736,7 +740,7 @@ namespace BTCPayServer.Hosting
             services.AddRateProvider<BitcoinKenyaRateProvider>();
             services.AddRateProvider<BitpayRateProvider>();
             services.AddRateProvider<RipioExchangeProvider>();
-            services.AddRateProvider<CryptoMarketExchangeRateProvider>();
+            services.AddRateProvider<NotbankExchangeRateProvider>();
             services.AddRateProvider<BitflyerRateProvider>();
             services.AddRateProvider<YadioRateProvider>();
             services.AddRateProvider<BtcTurkRateProvider>();
@@ -895,7 +899,7 @@ namespace BTCPayServer.Hosting
                 opt.LoginPath = "/login";
                 opt.AccessDeniedPath = "/errors/403";
                 opt.LogoutPath = "/logout";
-                ConfigureAccessDeniedRedirect(opt);
+                ConfigureCookieRedirects(opt);
             });
             services.AddAuthentication()
                 .AddCookie(AuthenticationSchemes.LimitedLogin, options =>
@@ -908,16 +912,25 @@ namespace BTCPayServer.Hosting
                     options.LoginPath = "/login";
                     options.AccessDeniedPath = "/errors/403";
                     options.LogoutPath = "/logout";
-                    ConfigureAccessDeniedRedirect(options);
+                    ConfigureCookieRedirects(options);
                 })
                 .AddAPIKeyAuthentication();
         }
 
-        private static void ConfigureAccessDeniedRedirect(CookieAuthenticationOptions options)
+        private static void ConfigureCookieRedirects(CookieAuthenticationOptions options)
         {
+            var onRedirectToLogin = options.Events.OnRedirectToLogin;
+            options.Events.OnRedirectToLogin = context => context.Response.HasStarted
+                ? Task.CompletedTask
+                : onRedirectToLogin(context);
+
             var onRedirectToAccessDenied = options.Events.OnRedirectToAccessDenied;
             options.Events.OnRedirectToAccessDenied = context =>
             {
+                if (context.Response.HasStarted)
+                {
+                    return Task.CompletedTask;
+                }
                 if (context.HttpContext.Items.TryGetValue(PermissionAuthorizationHandler.PolicyRequirementKey, out var p) &&
                     p is PolicyRequirement policyRequirement)
                 {

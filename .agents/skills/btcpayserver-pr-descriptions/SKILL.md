@@ -5,41 +5,41 @@ description: Use when writing, reviewing, or improving pull request descriptions
 
 # BTCPayServer Pull Request Descriptions
 
-Write pull request descriptions for the people who need to understand the change, not for people who can already read the diff.
+## Required context
 
-## Audience
+Before writing, reviewing, or modifying a pull request description:
 
-- Assume most readers are non-technical users, merchants, admins, support people, translators, or reviewers trying to understand the product impact.
-- Use technical details only when the pull request is itself technical and the details are necessary to review or explain the change.
-- Avoid implementation jargon such as controller, view model, migration, refactor, endpoint, dependency injection, database schema, or renamed class unless that is the actual user-facing concern.
+1. Read `docs/maintainers/coding-conventions.md`.
+2. Inspect the actual diff and relevant repository context. Do not infer product impact from the PR title alone.
+3. If the change affects the Greenfield API contract, also read `docs/maintainers/greenfield-api.md` before continuing.
 
-## Content
+Do not draft or modify the pull request description until the required files above have been read.
 
-- Explain what changed in terms of user-visible behavior, workflows, screens, settings, permissions, API behavior, or operational impact.
-- Describe why the change matters when it is not obvious from the title.
-- Include the practical before-and-after effect when relevant.
-- Mention limitations, compatibility concerns, or follow-up work if users or operators should know about them.
-- Do not repeat a file-by-file or commit-by-commit summary that reviewers can already see in the diff.
-- Do not describe purely internal implementation choices unless they affect how someone uses, deploys, reviews, or tests BTCPay Server.
+A change affects the Greenfield API contract when it changes or adds API routes, status codes, controller behavior, public request or response models, permissions, serialization, `BTCPayServerClient`, webhooks, OpenAPI definitions, or other externally observable API behavior.
 
-## Visual Evidence
+## PR description requirements
 
-- Prefer screenshots for visual changes.
-- Prefer a short video or GIF for flows, animations, checkout behavior, Point of Sale behavior, or changes that require several steps to understand.
-- Include visuals for UI changes unless the change is too small, invisible, or impractical to capture.
-- If visuals are omitted for a visual change, briefly explain why.
+Write for users, merchants, operators, support contributors, translators, and reviewers who need to understand the outcome rather than the implementation.
 
-## Suggested Structure
+The description should:
 
-- Start with a short paragraph explaining the functional change in plain language.
-- Add screenshots or a short video when applicable.
-- Add a concise testing note that describes the user flow or scenario checked, not just the command that was run.
-- Add technical notes only when they are necessary for reviewers, operators, integrators, or plugin authors.
+- Explain user-visible behavior, workflows, settings, permissions, API behavior, or operational impact in plain language.
+- Explain why the change matters.
+- Describe the practical before-and-after effect when useful.
+- Mention limitations, compatibility concerns, or follow-up work that affects users or operators.
+- Avoid simply repeating the diff.
+- Avoid routine verification commands unless they are specifically useful to the reader.
+- Include technical implementation details only when they are needed for review or to explain public behavior.
+- Include screenshots for visual changes.
+- Include a short video or GIF for multi-step UI flows when practical.
+- Briefly explain when useful visual evidence cannot be provided.
 
-## Style
+When the change affects the Greenfield API, describe relevant API-facing behavior and compatibility implications based on `docs/maintainers/greenfield-api.md`.
 
-- Be concise and concrete.
-- Prefer plain language over product-internal terminology.
-- Keep the description focused on outcomes and behavior.
-- Avoid filler such as "this PR updates files" or "this PR changes logic".
-- Avoid overstating the impact; say what changed and who benefits.
+## GitHub CLI formatting
+
+When creating or editing PR descriptions with `gh pr create` or `gh pr edit`:
+
+- Pass real multiline Markdown so GitHub renders paragraphs, lists, and code blocks correctly.
+- Do not pass literal `\n` sequences in quoted strings.
+- Use a heredoc, a temporary body file, or Bash ANSI-C quoting (`$'...'`) when invoking `gh` from the shell.

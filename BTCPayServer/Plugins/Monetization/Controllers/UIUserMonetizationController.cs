@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Abstractions.Extensions;
 using BTCPayServer.Client;
+using BTCPayServer.Controllers;
 using BTCPayServer.Data;
 using BTCPayServer.Data.Subscriptions;
 using BTCPayServer.Plugins.Subscriptions;
@@ -11,6 +12,7 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Localization;
 
 namespace BTCPayServer.Plugins.Monetization.Controllers;
 
@@ -20,9 +22,13 @@ public class UIUserMonetizationController(
     ApplicationDbContext ctx,
     MonetizationSettings settings,
     PoliciesSettings policies,
-    LinkGenerator linkGenerator
+    LinkGenerator linkGenerator,
+    CallbackGenerator callbackGenerator,
+    IStringLocalizer stringLocalizer
     ) : Controller
 {
+    public IStringLocalizer StringLocalizer { get; } = stringLocalizer;
+
     [HttpGet("~/monetization/new-user")]
     [AllowAnonymous]
     public async Task<IActionResult> NewUser()
@@ -40,11 +46,11 @@ public class UIUserMonetizationController(
             Plan = plan,
             NewSubscriber = true,
             IsTrial = plan.TrialDays > 0,
-            BaseUrl = Request.GetRequestBaseUrl()
+            BaseUrl = callbackGenerator.GetRequestBaseUrl()
         };
         ctx.PlanCheckouts.Add(checkout);
         await ctx.SaveChangesAsync();
-        return Redirect(linkGenerator.PlanCheckout(checkout.Id, checkout.BaseUrl));
+        return Redirect(linkGenerator.PlanCheckout(checkout.Id, Request.GetRequestBaseUrl()));
     }
 
     [HttpGet("~/account/billing")]
@@ -56,7 +62,10 @@ public class UIUserMonetizationController(
         var userId = User.GetId();
         var sub = await ctx.Subscribers.GetBySelector(offeringId, CustomerSelector.ByIdentity(SubscriberDataExtensions.IdentityType, userId));
         if (sub is null)
-            return NotFound();
+        {
+            TempData[WellKnownTempData.ErrorMessage] = StringLocalizer["No billing subscription is associated with your account."].Value;
+            return RedirectToAction(nameof(UIManageController.Index), "UIManage", new { area = "" });
+        }
 
         // With fast redirect, if we detect there is no can-access and we have only one plan change,
         // we go straight to a hard migration. (Which reimburses the user for the unused part of his current plan)

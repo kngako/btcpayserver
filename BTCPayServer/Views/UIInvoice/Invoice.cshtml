@@ -239,9 +239,9 @@
                     <tr>
                         <th text-translate="true">Order Id</th>
                         <td>
-                            @if (!string.IsNullOrEmpty(Model.TypedMetadata.OrderUrl))
+                            @if (!string.IsNullOrEmpty(Model.OrderUrl))
                             {
-                                <a href="@Model.TypedMetadata.OrderUrl" rel="noreferrer noopener" target="_blank">
+                                <a class="invoice-order-link" href="@Model.OrderUrl" rel="noreferrer noopener" target="_blank">
                                     @if (string.IsNullOrEmpty(Model.TypedMetadata.OrderId))
                                     {
                                         <span text-translate="true">View Order</span>
@@ -350,7 +350,7 @@
                 <div>
                     <h3 class="mb-3">
                         <span text-translate="true">Product Information</span>
-                        <a href="https://docs.btcpayserver.org/Development/InvoiceMetadata/" target="_blank" rel="noreferrer noopener">
+                        <a href="https://docs.btcpayserver.org/Developers/api/invoice-metadata/" target="_blank" rel="noreferrer noopener">
                             <vc:icon symbol="info" />
                         </a>
                     </h3>
@@ -385,7 +385,7 @@
                 <div>
                     <h3 class="mb-3">
                         <span text-translate="true">Buyer Information</span>
-                        <a href="https://docs.btcpayserver.org/Development/InvoiceMetadata/" target="_blank" rel="noreferrer noopener">
+                        <a href="https://docs.btcpayserver.org/Developers/api/invoice-metadata/" target="_blank" rel="noreferrer noopener">
                             <vc:icon symbol="info" />
                         </a>
                     </h3>
@@ -463,7 +463,7 @@
                 <div>
                     <h3 class="mb-3">
                         <span text-translate="true">Receipt Information</span>
-                        <a href="https://docs.btcpayserver.org/Development/InvoiceMetadata/" target="_blank" rel="noreferrer noopener">
+                        <a href="https://docs.btcpayserver.org/Developers/api/invoice-metadata/" target="_blank" rel="noreferrer noopener">
                             <vc:icon symbol="info" />
                         </a>
                     </h3>
@@ -475,7 +475,7 @@
                 <div>
                     <h3 class="mb-3">
                         <span text-translate="true">Additional Information</span>
-                        <a href="https://docs.btcpayserver.org/Development/InvoiceMetadata/" target="_blank" rel="noreferrer noopener">
+                        <a href="https://docs.btcpayserver.org/Developers/api/invoice-metadata/" target="_blank" rel="noreferrer noopener">
                             <vc:icon symbol="info" />
                         </a>
                     </h3>
@@ -602,7 +602,7 @@
             }
             @if ((Model.Refunds?.Count ?? 0) > 0)
             {
-                <section class="mt-4">
+                <section class="mt-4" permission="@Policies.CanViewPullPayments">
                     <h3 class="mb-3" text-translate="true">Refunds</h3>
                     <div class="table-responsive-xl">
                         <table class="table table-hover mb-5">

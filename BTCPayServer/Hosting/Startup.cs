@@ -23,6 +23,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Rewrite;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.Extensions.Configuration;
@@ -100,7 +101,7 @@ namespace BTCPayServer.Hosting
                 .PersistKeysToFileSystem(new DirectoryInfo(new DataDirectories().Configure(Configuration).DataDir));
 
             services.AddScoped<ISecurityStampValidator, BTCPayServerSecurityStampValidator>();
-            services.AddSingleton<BTCPayServerSecurityStampValidator.DisabledUsers>();
+            services.AddSingleton<BTCPayServerSecurityStampValidator.SecurityStampInvalidator>();
             services.AddIdentity<ApplicationUser, IdentityRole>()
                 .AddEntityFrameworkStores<ApplicationDbContext>()
                 .AddDefaultTokenProviders()
@@ -133,12 +134,10 @@ namespace BTCPayServer.Hosting
             });
             services.AddFido2(options =>
                 {
-                    options.ServerName = "BTCPay Server";
+                    options.RPName = "BTCPay Server";
                 })
-                .AddCachedMetadataService(config =>
-                {
-                    config.AddFidoMetadataRepository();
-                });
+                .AddCachedMetadataService()
+                .AddFidoMetadataRepository();
             var descriptor = services.Single(descriptor => descriptor.ServiceType == typeof(Fido2Configuration));
             services.Remove(descriptor);
             services.AddScoped(provider =>
@@ -146,9 +145,9 @@ namespace BTCPayServer.Hosting
                 var httpContext = provider.GetService<IHttpContextAccessor>();
                 return new Fido2Configuration()
                 {
-                    ServerName = "BTCPay Server",
+                    RPName = "BTCPay Server",
                     Origins = new[] { $"{httpContext.HttpContext.Request.Scheme}://{httpContext.HttpContext.Request.Host}" }.ToHashSet(),
-                    ServerDomain = httpContext.HttpContext.Request.Host.Host
+                    RPID = httpContext.HttpContext.Request.Host.Host
                 };
             });
             services.AddScoped<Fido2Service>();
@@ -161,6 +160,9 @@ namespace BTCPayServer.Hosting
                  o.Filters.Add(new XXSSProtectionAttribute());
                  o.Filters.Add(new ReferrerPolicyAttribute("same-origin"));
                  o.ModelBinderProviders.Insert(0, new ModelBinders.DefaultModelBinderProvider());
+                 var routeProvider = o.ValueProviderFactories.OfType<RouteValueProviderFactory>().Single();
+                 o.ValueProviderFactories.Remove(routeProvider);
+                 o.ValueProviderFactories.Insert(0, routeProvider);
                  if (!Configuration.GetOrDefault<bool>("nocsp", false))
                      o.Filters.Add(new ContentSecurityPolicyAttribute(CSPTemplate.AntiXSS));
                  o.Filters.Add(new JsonHttpExceptionFilter());

@@ -33,7 +33,7 @@
 <div class="sticky-header">
     <h2>
         @ViewData["Title"]
-        <a href="https://docs.btcpayserver.org/Accounting/" target="_blank" rel="noreferrer noopener" title="@StringLocalizer["More information..."]">
+        <a href="https://docs.btcpayserver.org/Reporting/" target="_blank" rel="noreferrer noopener" title="@StringLocalizer["More information..."]">
             <vc:icon symbol="info" />
         </a>
     </h2>
@@ -140,7 +140,7 @@
                         <a :href="getInvoiceUrl(value)"
                            target="_blank"
                            v-if="srv.result.fields[columnIndex].type === 'invoice_id'">{{ displayValue(value) }}</a>
-                        <template v-else-if="srv.result.fields[columnIndex].type === 'tx_id'">
+                        <template v-else-if="value && srv.result.fields[columnIndex].type === 'tx_id'">
                             <vc:truncate-center text="value" is-vue="true" padding="15" classes="truncate-center-id"
                                                 link="getExplorerUrl(value, row[columnIndex-1])" />
                         </template>

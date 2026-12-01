@@ -4,7 +4,6 @@ using System.Linq;
 using System.Threading.Tasks;
 using BTCPayServer.Abstractions.Constants;
 using BTCPayServer.Abstractions.Models;
-using BTCPayServer.Client;
 using BTCPayServer.Controllers;
 using BTCPayServer.Data;
 using BTCPayServer.Models;
@@ -24,7 +23,7 @@ namespace BTCPayServer.Plugins.Bitpay.Controllers;
 
 [Route("stores")]
 [Authorize(AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-[Authorize(Policy = Policies.CanViewStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+[Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
 [Area(BitpayPlugin.Area)]
 public class UIStoresTokenController(
     TokenRepository tokenRepository,
@@ -33,7 +32,8 @@ public class UIStoresTokenController(
     StoreRepository storeRepository,
     IHtmlHelper html,
     PaymentMethodHandlerDictionary handlers,
-    PermissionService permissionService) : Controller
+    PermissionService permissionService,
+    IAuthorizationService authorizationService) : Controller
 {
     public IStringLocalizer StringLocalizer { get; } = stringLocalizer;
     public StoreData CurrentStore => HttpContext.GetStoreDataOrNull() ?? throw new InvalidOperationException("Store not found");
@@ -43,7 +43,7 @@ public class UIStoresTokenController(
     public bool StoreNotConfigured { get; set; }
     public string? GeneratedPairingCode { get; set; }
     [HttpGet("{storeId}/tokens")]
-    [Authorize(Policy = Policies.CanViewStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> ListTokens()
     {
         var model = new TokensViewModel();
@@ -55,14 +55,11 @@ public class UIStoresTokenController(
             SIN = t.SIN,
             Id = t.Value
         }).ToArray();
-
-        model.ApiKey = (await tokenRepository.GetLegacyAPIKeys(CurrentStore.Id)).FirstOrDefault();
-        model.EncodedApiKey = model.ApiKey == null ? "*API Key*" : Encoders.Base64.EncodeData(Encoders.ASCII.DecodeData(model.ApiKey));
         return View(model);
     }
 
     [HttpGet("{storeId}/tokens/{tokenId}/revoke")]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> RevokeToken(string tokenId)
     {
         var token = await tokenRepository.GetToken(tokenId);
@@ -72,7 +69,7 @@ public class UIStoresTokenController(
     }
 
     [HttpPost("{storeId}/tokens/{tokenId}/revoke")]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> RevokeTokenConfirm(string tokenId)
     {
         var token = await tokenRepository.GetToken(tokenId);
@@ -82,11 +79,11 @@ public class UIStoresTokenController(
             TempData[WellKnownTempData.ErrorMessage] = "Failure to revoke this token.";
         else
             TempData[WellKnownTempData.SuccessMessage] = "Token revoked";
-        return RedirectToAction(nameof(ListTokens), new { storeId = token?.StoreId });
+        return RedirectToAction(nameof(ListTokens), new { storeId = CurrentStore.Id });
     }
 
     [HttpGet("{storeId}/tokens/{tokenId}")]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> ShowToken(string tokenId)
     {
         var token = await tokenRepository.GetToken(tokenId);
@@ -96,7 +93,7 @@ public class UIStoresTokenController(
     }
 
     [HttpGet("{storeId}/tokens/create")]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public IActionResult CreateToken(string storeId)
     {
         var model = new CreateTokenViewModel();
@@ -107,7 +104,7 @@ public class UIStoresTokenController(
     }
 
     [HttpPost("{storeId}/tokens/create")]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> CreateToken(string storeId, CreateTokenViewModel model)
     {
         if (!ModelState.IsValid)
@@ -125,6 +122,10 @@ public class UIStoresTokenController(
         };
         if (store == null)
             return Challenge(AuthenticationSchemes.Cookie);
+
+        if (!(await authorizationService.AuthorizeAsync(User, store.Id, BitpayPolicies.CanManageLegacyAccessTokens)).Succeeded)
+            return Challenge(AuthenticationSchemes.Cookie);
+
         var tokenRequest = new TokenRequest()
         {
             Label = model.Label,
@@ -166,7 +167,7 @@ public class UIStoresTokenController(
         var model = new CreateTokenViewModel();
         ViewBag.HidePublicKey = true;
         ViewBag.ShowStores = true;
-        var stores = (await storeRepository.GetStoresByUserId(userId)).Where(data => data.HasPolicy(userId, Policies.CanModifyStoreSettings, permissionService)).ToArray();
+        var stores = (await storeRepository.GetStoresByUserId(userId)).Where(data => data.HasPolicy(userId, BitpayPolicies.CanManageLegacyAccessTokens, permissionService)).ToArray();
 
         model.Stores = new SelectList(stores, nameof(CurrentStore.Id), nameof(CurrentStore.StoreName));
         if (!model.Stores.Any())
@@ -182,30 +183,6 @@ public class UIStoresTokenController(
     public Task<IActionResult> CreateToken2(CreateTokenViewModel model)
     {
         return CreateToken(model.StoreId, model);
-    }
-
-    [HttpPost("{storeId}/tokens/apikey")]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
-    public async Task<IActionResult> GenerateAPIKey(string storeId, string command = "")
-    {
-        var store = HttpContext.GetStoreDataOrNull();
-        if (store == null)
-            return NotFound();
-        if (command == "revoke")
-        {
-            await tokenRepository.RevokeLegacyAPIKeys(CurrentStore.Id);
-            TempData[WellKnownTempData.SuccessMessage] = "API Key revoked";
-        }
-        else
-        {
-            await tokenRepository.GenerateLegacyAPIKey(CurrentStore.Id);
-            TempData[WellKnownTempData.SuccessMessage] = "API Key re-generated";
-        }
-
-        return RedirectToAction(nameof(ListTokens), new
-        {
-            storeId
-        });
     }
 
     [HttpGet("/api-access-request")]
@@ -231,7 +208,7 @@ public class UIStoresTokenController(
             return RedirectToAction(nameof(UIHomeController.Index), "UIHome");
         }
 
-        var stores = (await storeRepository.GetStoresByUserId(userId)).Where(data => data.HasPolicy(userId, Policies.CanModifyStoreSettings, permissionService)).ToArray();
+        var stores = (await storeRepository.GetStoresByUserId(userId)).Where(data => data.HasPolicy(userId, BitpayPolicies.CanManageLegacyAccessTokens, permissionService)).ToArray();
         return View(new PairingModel
         {
             Id = pairing.Id,
@@ -247,7 +224,7 @@ public class UIStoresTokenController(
     }
 
     [HttpPost("/api-access-request")]
-    [Authorize(Policy = Policies.CanModifyStoreSettings, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
+    [Authorize(Policy = BitpayPolicies.CanManageLegacyAccessTokens, AuthenticationSchemes = AuthenticationSchemes.Cookie)]
     public async Task<IActionResult> Pair(string pairingCode, string storeId)
     {
         var store = CurrentStore;

@@ -154,6 +154,41 @@ public class WalletTests(ITestOutputHelper helper) : UnitTestBase(helper)
 
     [Fact]
     [Trait("Playwright", "Playwright-2")]
+    public async Task CanAddLabelsOnWalletSendPage()
+    {
+        await using var s = CreatePlaywrightTester();
+        await s.StartAsync();
+        await s.Server.ExplorerNode.GenerateAsync(1);
+        await s.RegisterNewUser(true);
+        await s.CreateNewStore();
+        await s.GenerateWallet(isHotWallet: true);
+
+        await s.GoToUrl($"wallets/{s.WalletId}/send");
+
+        // Regression: app-relative URLs must be resolved by the UrlResolutionTagHelper,
+        // otherwise tom-select 404s and the label manager never initializes
+        var content = await s.Page.ContentAsync();
+        Assert.DoesNotContain("src=\"~/", content);
+        Assert.DoesNotContain("href=\"~/", content);
+
+        // The label manager is initialized by tom-select
+        await s.Page.WaitForSelectorAsync("input.label-manager.tomselected");
+        var hasTomSelect = await s.Page.EvaluateAsync<bool>(
+            "() => !!document.querySelector('input.label-manager').tomselect");
+        Assert.True(hasTomSelect, "TomSelect was not initialized on the label manager");
+
+        // Can add a label?
+        await TestUtils.EventuallyAsync(async () =>
+        {
+            await s.Page.ClickAsync("div.label-manager input");
+            await s.Page.FillAsync("div.label-manager input", "send-label");
+            await s.Page.Keyboard.PressAsync("Enter");
+            await s.Page.WaitForSelectorAsync("[data-value='send-label']");
+        });
+    }
+
+    [Fact]
+    [Trait("Playwright", "Playwright-2")]
     public async Task CanManageWallet()
     {
         await using var s = CreatePlaywrightTester();
@@ -1056,11 +1091,11 @@ public class WalletTests(ITestOutputHelper helper) : UnitTestBase(helper)
             });
 
         await s.GoToWalletTransactions(s.WalletId);
-        await SelectWalletDirection(s, "Outgoing");
+        await SelectWalletDirection(s, "Sent");
         await s.SearchFilters.SelectLabel(targetLabel);
         await s.Page.WaitForLoadStateAsync();
 
-        await AssertDirectionToggle(s, "Outgoing");
+        await AssertDirectionToggle(s, "Sent");
         await Expect(s.SearchFilters.LabelSelectorToggle).ToContainTextAsync(targetLabel);
 
         var hiddenSearchTerm = await s.SearchFilters.SearchTermValue();
@@ -1119,9 +1154,9 @@ public class WalletTests(ITestOutputHelper helper) : UnitTestBase(helper)
         await s.GoToWalletTransactions(s.WalletId);
         await s.SearchFilters.AssertSearchText(string.Empty);
 
-        await SelectWalletDirection(s, "Outgoing");
+        await SelectWalletDirection(s, "Sent");
 
-        await AssertDirectionToggle(s, "Outgoing");
+        await AssertDirectionToggle(s, "Sent");
         Assert.Contains("direction:out", await s.SearchFilters.SearchTermValue());
         await s.SearchFilters.AssertSearchText(string.Empty);
         await Expect(s.Page.Locator(".transaction-row .amount-col .text-danger").First).ToBeVisibleAsync();
@@ -1154,6 +1189,11 @@ public class WalletTests(ITestOutputHelper helper) : UnitTestBase(helper)
         await s.Server.ExplorerNode.GenerateAsync(1);
 
         var client = await s.AsTestAccount().CreateClient();
+        await TestUtils.EventuallyAsync(async () =>
+        {
+            Assert.Contains(await client.GetOnChainWalletUTXOs(s.StoreId, "BTC"),
+                utxo => utxo.Confirmations > 0);
+        });
         var nodeAddress = await s.Server.ExplorerNode.GetNewAddressAsync();
         var outgoingTx = await client.CreateOnChainTransaction(s.StoreId, "BTC", new CreateOnChainTransactionRequest
         {
@@ -1200,13 +1240,13 @@ public class WalletTests(ITestOutputHelper helper) : UnitTestBase(helper)
         await AssertDateRangeTimeZone(selectedTimeZone);
 
         await s.SearchFilters.FillSearchText(targetLabel);
-        await SelectWalletDirection(s, "Outgoing");
+        await SelectWalletDirection(s, "Sent");
 
         await s.SearchFilters.AssertSearchText(targetLabel);
         var searchTermWithFilters = await s.SearchFilters.SearchTermValue();
         Assert.Contains("direction:out", searchTermWithFilters);
         Assert.Contains($"timezone:{selectedTimeZone}", searchTermWithFilters);
-        await AssertDirectionToggle(s, "Outgoing");
+        await AssertDirectionToggle(s, "Sent");
         await Expect(s.Page.Locator(".transaction-row")).ToHaveCountAsync(1);
         await Expect(s.SearchFilters.ClearAllFiltersButton).ToHaveCountAsync(1);
 
@@ -1215,7 +1255,7 @@ public class WalletTests(ITestOutputHelper helper) : UnitTestBase(helper)
         await s.SearchFilters.AssertSearchText(string.Empty);
         await Expect(s.SearchFilters.SearchTerm).ToHaveValueAsync($"timezone:{selectedTimeZone}");
         await AssertDateRangeTimeZone(selectedTimeZone);
-        await AssertDirectionToggle(s, "All Directions");
+        await AssertDirectionToggle(s, "All");
         await Expect(s.SearchFilters.ClearAllFiltersButton).ToHaveCountAsync(0);
         Assert.True(await s.Page.Locator(".transaction-row").CountAsync() >= 2);
         await Expect(s.Page.Locator(".transaction-row .amount-col .text-danger").First).ToBeVisibleAsync();
@@ -1296,7 +1336,7 @@ public class WalletTests(ITestOutputHelper helper) : UnitTestBase(helper)
         await s.GoToWalletTransactions(s.WalletId);
         await s.SearchFilters.FillSearchText(targetSearchText);
 
-        await SelectWalletDirection(s, "Outgoing");
+        await SelectWalletDirection(s, "Sent");
 
         await s.SearchFilters.SelectLabel(targetLabel);
 
