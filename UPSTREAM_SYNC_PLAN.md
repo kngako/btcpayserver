@@ -179,3 +179,19 @@ git merge-tree --write-tree --name-only origin/fork upstream/master
 # upstream changes in the fork's files
 git log --oneline master..upstream/master -- BTCPayServer/Controllers/UIInvoiceController.UI.cs BTCPayServer/Payments/Lightning/LightningLikePaymentHandler.cs
 ```
+
+---
+
+## Progress log
+
+### 2026-12-01
+
+| Phase | Status | Notes |
+|---|---|---|
+| 1. Preparation | ⚠️ Partly done | Local tags `pre-sync/master-v2.4.2` and `pre-sync/fork` created. **Not pushed.** Production checks (DB dump, storage provider, migration state, LN connection, plugins, integration inventory) still need someone with production access. |
+| 2. Sync `master` | ⚠️ Done locally | `master` fast-forwarded to `v2.4.7` (`2868deedd`). `git push origin master` was **refused (HTTP 403)**: the local git credentials belong to a different GitHub account than `kngako`. |
+| 3. Rebuild `fork` | ✅ Code done, ⏳ not built | New branch `fork-2.4.7` (from `v2.4.7`) carries the fork's delta as clean commits: (A) keep LNURL for unset top-up invoices, with `CheckoutUITests` updated to expect 3 payment methods; (B) `LightningLikePaymentHandler.BuildLightningInvoiceRequest` handles `itemDesc` and the `itemCode=descriptionHash` hash, keeping upstream's amountless top-up BOLT11. Fast tests are in `LightningInvoiceDescriptionTests`. **Not compiled or tested yet**: the repo needs the .NET 10 SDK (only 8.0.407 is installed) and the Docker daemon is not running. |
+| 4. Staging | ⏳ Pending | Needs infrastructure access. |
+| 5. Production | ⏳ Pending | Needs infrastructure access. |
+| 6. Next hop | ✅ Dry run passed | Local branch `fork-next` = the same commits rebased onto `upstream/master` (`d4a317749`) with **no conflicts**. Hold it until upstream tags the next release and Phase 5 is done. |
+| 7. Housekeeping | ⏳ Pending | Deleting stale remote branches and tags needs push access and explicit sign-off. |
