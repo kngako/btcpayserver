@@ -13,6 +13,7 @@ using BTCPayServer.Lightning;
 using BTCPayServer.Payments.Bitcoin;
 using BTCPayServer.Security;
 using BTCPayServer.Services;
+using BTCPayServer.Services.Invoices;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Options;
 using NBitcoin;
@@ -111,7 +112,7 @@ namespace BTCPayServer.Payments.Lightning
                     // For top-up invoices, pass LightMoney.Zero to request an amountless bolt11.
                     // The backend decides whether it supports this
                     var invoiceAmount = isTopUpInvoice ? LightMoney.Zero : new LightMoney(due, LightMoneyUnit.BTC);
-                    var request = new CreateInvoiceParams(invoiceAmount, description, expiry);
+                    var request = BuildLightningInvoiceRequest(invoice.Metadata, invoiceAmount, description, expiry);
                     request.PrivateRouteHints = storeBlob.LightningPrivateRouteHints;
                     lightningInvoice = await client.CreateInvoice(request, cts.Token);
 
@@ -146,6 +147,28 @@ namespace BTCPayServer.Payments.Lightning
             if (details.PaymentHash is {} h)
                 context.TrackedDestinations.Add(h.ToString());
             paymentPrompt.Details = JObject.FromObject(details, Serializer);
+        }
+
+        /// <summary>
+        /// Item code that asks for the BOLT11 to commit to <see cref="InvoiceMetadata.ItemDesc"/>
+        /// through a description hash (<c>h</c> tag) instead of carrying it in clear text.
+        /// </summary>
+        public const string DescriptionHashItemCode = "descriptionHash";
+
+        /// <summary>
+        /// Builds the BOLT11 request. When the invoice has an item description it is used verbatim
+        /// as the BOLT11 description (instead of the store's description template), and with
+        /// <see cref="DescriptionHashItemCode"/> as item code only its hash is put in the BOLT11.
+        /// </summary>
+        public static CreateInvoiceParams BuildLightningInvoiceRequest(InvoiceMetadata metadata, LightMoney amount, string templateDescription, TimeSpan expiry)
+        {
+            var itemDesc = metadata.ItemDesc;
+            if (string.IsNullOrEmpty(itemDesc))
+                return new CreateInvoiceParams(amount, templateDescription, expiry);
+            return new CreateInvoiceParams(amount, itemDesc, expiry)
+            {
+                DescriptionHashOnly = metadata.ItemCode == DescriptionHashItemCode
+            };
         }
 
 
