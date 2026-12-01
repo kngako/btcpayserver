@@ -190,8 +190,15 @@ git log --oneline master..upstream/master -- BTCPayServer/Controllers/UIInvoiceC
 |---|---|---|
 | 1. Preparation | ⚠️ Partly done | Local tags `pre-sync/master-v2.4.2` and `pre-sync/fork` created. **Not pushed.** Production checks (DB dump, storage provider, migration state, LN connection, plugins, integration inventory) still need someone with production access. |
 | 2. Sync `master` | ⚠️ Done locally | `master` fast-forwarded to `v2.4.7` (`2868deedd`). `git push origin master` was **refused (HTTP 403)**: the local git credentials belong to a different GitHub account than `kngako`. |
-| 3. Rebuild `fork` | ✅ Code done, ⏳ not built | New branch `fork-2.4.7` (from `v2.4.7`) carries the fork's delta as clean commits: (A) keep LNURL for unset top-up invoices, with `CheckoutUITests` updated to expect 3 payment methods; (B) `LightningLikePaymentHandler.BuildLightningInvoiceRequest` handles `itemDesc` and the `itemCode=descriptionHash` hash, keeping upstream's amountless top-up BOLT11. Fast tests are in `LightningInvoiceDescriptionTests`. **Not compiled or tested yet**: the repo needs the .NET 10 SDK (only 8.0.407 is installed) and the Docker daemon is not running. |
+| 3. Rebuild `fork` | ✅ Built and fast tests pass, ⏳ UI test pending | New branch `fork-2.4.7` (from `v2.4.7`) carries the fork's delta as clean commits: (A) keep LNURL for unset top-up invoices, with `CheckoutUITests` updated to expect 3 payment methods; (B) `LightningLikePaymentHandler.BuildLightningInvoiceRequest` handles `itemDesc` and the `itemCode=descriptionHash` hash, keeping upstream's amountless top-up BOLT11. See the 2026-12-01 (later) entry for build and test results. |
 | 4. Staging | ⏳ Pending | Needs infrastructure access. |
 | 5. Production | ⏳ Pending | Needs infrastructure access. |
 | 6. Next hop | ✅ Dry run passed | Local branch `fork-next` = the same commits rebased onto `upstream/master` (`d4a317749`) with **no conflicts**. Hold it until upstream tags the next release and Phase 5 is done. |
 | 7. Housekeeping | ⏳ Pending | Deleting stale remote branches and tags needs push access and explicit sign-off. |
+
+### 2026-12-01 (later): build and test on .NET SDK 10.0.404
+
+- `dotnet build btcpayserver.sln` on `fork-2.4.7`: **succeeded**, 0 errors, no warnings in the changed files.
+- `LightningInvoiceDescriptionTests`: **5/5 passed**.
+- All `Fast=Fast` tests: **298/299 passed**. The one failure, `POSTests.CanParseOldYmlCorrectly`, is an upstream locale problem: it fails under the `en_ZA` region (comma decimal separator) and passes with `LC_ALL=en_US.UTF-8`. None of the fork commits touch POS code.
+- `CheckoutUITests.CanConfigureCheckout` (Playwright): **not run yet**, because the Docker test stack is not running.
